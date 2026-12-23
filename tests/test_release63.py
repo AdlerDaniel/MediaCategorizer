@@ -15,7 +15,6 @@ from media_categorizer.video_export import ExportOptions, VideoExport, signature
 from media_categorizer.video_editor import VideoEditor
 from media_categorizer.photo_editor import PhotoEditor
 from media_categorizer.library import LibraryDialog
-from media_categorizer.appearance import AppearanceDialog
 from media_categorizer.ui import apply_theme, THEME_NAMES
 from media_categorizer_v4_5 import MediaCategorizer
 from test_video_editor import ffmpeg, rms
@@ -202,21 +201,14 @@ class Release63Tests(unittest.TestCase):
             self.spin(lambda: library.worker is None)
             main.close()
 
-    def test_appearance_size_labels_persist_across_themes(self):
+    def test_compact_size_and_labels_are_fixed_across_themes(self):
         main = MediaCategorizer()
-        dialog = AppearanceDialog(main)
         try:
-            dialog.size.setCurrentIndex(dialog.size.findData('large'))
-            dialog.labels.setChecked(True)
             for theme in THEME_NAMES:
                 main.set_theme(theme)
-                self.assertEqual(main.open_file_btn.text(), 'Файл')
-                self.assertGreater(main.open_file_btn.height(), 38)
-                self.assertEqual(main.settings['ui_size'], 'large')
-            dialog.size.setCurrentIndex(dialog.size.findData('compact'))
-            dialog.labels.setChecked(False)
-            self.assertLess(main.open_file_btn.height(), 38)
-            self.assertEqual(main.open_file_btn.text(), '')
+                self.assertEqual(main.undo_btn.text(), 'Отменить')
+                self.assertLess(main.undo_btn.height(), 38)
+                self.assertEqual(main.settings['ui_size'], 'compact')
+                self.assertTrue(main.settings['icon_labels'])
         finally:
-            dialog.accept()
             main.close()

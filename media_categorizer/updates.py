@@ -11,7 +11,7 @@ import threading
 import urllib.request
 from PySide6.QtCore import QThread, Signal, QObject, QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QTextEdit, QProgressBar, QMessageBox
-from .constants import APP_VERSION
+from .constants import APP_NAME, APP_VERSION
 from .settings import app_config_dir
 from .ui import IconButton
 from .update_launch import independent_environment, installer_command, external_dll_search
@@ -118,7 +118,7 @@ class UpdatesDialog(QDialog):
         self.download_btn.clicked.connect(self.download)
         self.install_btn.clicked.connect(self.install)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel('Media Categorizer · версия ' + APP_VERSION))
+        layout.addWidget(QLabel(APP_NAME + ' · версия ' + APP_VERSION))
         layout.addWidget(QLabel('Источник обновлений GitHub (владелец/репозиторий)'))
         layout.addWidget(self.repository)
         layout.addWidget(self.status)
@@ -192,7 +192,8 @@ class UpdatesDialog(QDialog):
             self.install_btn.setEnabled(False)
             self.download_btn.setEnabled(True)
             return
-        if self.main.active_file_operation or self.main.file_operation_queue or getattr(self.main, 'active_audio_removal', None):
+        if (self.main.active_file_operation or self.main.file_operation_queue or
+                getattr(self.main, 'active_audio_removal', None) or getattr(self.main, 'photo_mirrors', None)):
             QMessageBox.information(self, 'Обновление', 'Дождитесь завершения очереди операций.')
             return
         script = installer_command(self.downloaded)
@@ -205,6 +206,8 @@ class UpdatesDialog(QDialog):
         except OSError as exc:
             self.status.setText('Не удалось запустить обновление: ' + str(exc))
             return
+        from .storage import preserve_update_on_exit
+        preserve_update_on_exit()
         self.accept()
         self.main.close()
 
@@ -223,7 +226,7 @@ class UpdatePrompt(UpdatesDialog):
         super().__init__(main)
         self.release = release
         self.auto_install = True
-        self.setWindowTitle('Доступно обновление Media Categorizer')
+        self.setWindowTitle('Доступно обновление ' + APP_NAME)
         self.status.setText('Доступна версия ' + release['version'] + '. Нажмите «Обновить»: программа скачает обновление, закроется и запустится после установки.')
         self.notes.setPlainText(release.get('notes', ''))
         self.repository.setReadOnly(True)

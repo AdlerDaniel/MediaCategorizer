@@ -163,7 +163,8 @@ class ReleaseTests(unittest.TestCase):
         assets = TimelineAssets(path, 1, True)
         assets.start()
         self.assertTrue(assets.wait(15000))
-        self.assertTrue(assets.images)
+        self.assertEqual(len(assets.images), assets.count)
+        self.assertLess(abs(assets.images[0].width()/assets.images[0].height()-16/9), .02)
         self.assertFalse(assets.waveform.isNull())
         for options, size, fps in [(ExportOptions('1080',24,'compact'),(1920,1080),'24/1'),
                                    (ExportOptions('source',0,'high'),(1920,1080),'24/1')]:

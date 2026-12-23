@@ -1,13 +1,15 @@
 """Theme-aware audio waveform and compact circular processing indicator."""
 import math
 from PySide6.QtCore import Qt, QRectF, QSize, Signal, QTimer
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPen, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 from .ui import COLORS, ui_scale
 
 
 class WaveformWidget(QWidget):
     seekRequested = Signal(float)
+    scrubStarted = Signal()
+    scrubFinished = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -17,6 +19,10 @@ class WaveformWidget(QWidget):
         self.message = ''
         self.total_bins = 0
         self.visible_bins = 0.
+        self._wave_path = QPainterPath()
+        self._wave_dirty = True
+        self._wave_images = None
+        self._wave_image_key = None
         self.reveal_timer = QTimer(self)
         self.reveal_timer.setInterval(16)
         self.reveal_timer.timeout.connect(self._reveal)
@@ -33,6 +39,7 @@ class WaveformWidget(QWidget):
         self.update()
 
     def set_loading(self):
+        self._wave_dirty = True
         self.reveal_timer.stop()
         self.peaks, self.duration, self.position = (), 0., 0.
         self.total_bins, self.visible_bins = 0, 0.
@@ -41,6 +48,7 @@ class WaveformWidget(QWidget):
         self.update()
 
     def set_partial(self, peaks, duration, total_bins):
+        self._wave_dirty = True
         self.peaks = tuple(peaks)
         self.duration = max(0., float(duration))
         self.total_bins = max(len(self.peaks), int(total_bins))
@@ -55,6 +63,7 @@ class WaveformWidget(QWidget):
         self.update()
 
     def set_data(self, peaks, duration, animate=False):
+        self._wave_dirty = True
         self.peaks = tuple(peaks)
         self.total_bins = len(self.peaks)
         self.duration = max(0., float(duration))
@@ -76,6 +85,7 @@ class WaveformWidget(QWidget):
         return max(0., min(1., (20 * math.log10(peak) + 72) / 72))
 
     def set_error(self, error):
+        self._wave_dirty = True
         self.reveal_timer.stop()
         self.peaks = ()
         self.message = 'Не удалось построить аудиограмму'
@@ -89,6 +99,48 @@ class WaveformWidget(QWidget):
     def waveform_rect(self):
         return QRectF(self.rect()).adjusted(9, 6, -9, -6)
 
+    def resizeEvent(self, event):
+        self._wave_dirty = True
+        super().resizeEvent(event)
+
+    def _cached_wave_path(self, rect):
+        if self._wave_dirty:
+            path = QPainterPath()
+            bars = max(1, int(rect.width() / 3))
+            for i in range(bars):
+                left = i * self.total_bins // bars
+                if left >= len(self.peaks):
+                    break
+                right = min(len(self.peaks), max(left + 1, (i + 1) * self.total_bins // bars))
+                height = max(.65, self.amplitude(max(self.peaks[left:right] or (0.,))) * rect.height() / 2)
+                x = rect.left() + (i + .5) * rect.width() / bars
+                path.moveTo(x, rect.center().y() - height)
+                path.lineTo(x, rect.center().y() + height)
+            self._wave_path = path
+            self._wave_dirty = False
+        return self._wave_path
+
+    def _cached_wave_images(self, rect, accent):
+        dpr = self.devicePixelRatioF()
+        key = (self.width(), self.height(), dpr, accent)
+        if self._wave_dirty or self._wave_images is None or self._wave_image_key != key:
+            path = self._cached_wave_path(rect)
+            images = []
+            for alpha in (125, 230):
+                image = QPixmap(max(1, round(self.width()*dpr)), max(1, round(self.height()*dpr)))
+                image.setDevicePixelRatio(dpr)
+                image.fill(Qt.transparent)
+                painter = QPainter(image)
+                painter.setRenderHint(QPainter.Antialiasing)
+                color = QColor(accent)
+                color.setAlpha(alpha)
+                painter.setPen(QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap))
+                painter.drawPath(path)
+                painter.end()
+                images.append(image)
+            self._wave_images, self._wave_image_key = images, key
+        return self._wave_images
+
     def _seek(self, x):
         rect = self.waveform_rect()
         if self.duration > 0 and rect.width() > 0:
@@ -98,6 +150,7 @@ class WaveformWidget(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self.scrubStarted.emit()
             self._seek(event.position().x())
             event.accept()
         else:
@@ -109,6 +162,14 @@ class WaveformWidget(QWidget):
             event.accept()
         else:
             super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._seek(event.position().x())
+            self.scrubFinished.emit()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Left, Qt.Key_Right):
@@ -127,30 +188,23 @@ class WaveformWidget(QWidget):
         p.drawRoundedRect(QRectF(self.rect()), 8, 8)
         rect = self.waveform_rect()
         center = rect.center().y()
-        p.setPen(QColor(c['border']))
-        p.drawLine(rect.left(), center, rect.right(), center)
+        if not self.message:
+            p.setPen(QColor(c['border']))
+            p.drawLine(rect.left(), center, rect.right(), center)
         if self.peaks:
-            bars = max(1, int(rect.width() / 3))
             p.save()
             p.setClipRect(QRectF(rect.left(), rect.top(),
                                 rect.width() * self.visible_bins / max(1, self.total_bins), rect.height()))
-            for i in range(bars):
-                left = i * self.total_bins // bars
-                if left >= min(len(self.peaks), math.ceil(self.visible_bins)):
-                    break
-                right = min(len(self.peaks), max(left + 1, (i + 1) * self.total_bins // bars))
-                peak = max(self.peaks[left:right] or (0.,))
-                height = max(.65, self.amplitude(peak) * rect.height() / 2)
-                x = rect.left() + (i + .5) * rect.width() / bars
-                color = QColor(c['accent'])
-                color.setAlpha(230 if (i + .5) / bars <= self.position / max(.001, self.duration) else 125)
-                p.setPen(QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap))
-                p.drawLine(x, center - height, x, center + height)
+            unplayed, played = self._cached_wave_images(rect, c['accent'])
+            p.drawPixmap(0, 0, unplayed)
+            p.setClipRect(QRectF(rect.left(), rect.top(),
+                                rect.width() * min(1., self.position / max(.001, self.duration)), rect.height()), Qt.IntersectClip)
+            p.drawPixmap(0, 0, played)
             p.restore()
         if self.message:
             p.setPen(QColor(c['muted']))
-            p.drawText(self.rect(), Qt.AlignCenter, self.message)
-        if self.duration > 0:
+            p.drawText(self.rect().adjusted(6,0,-6,0), Qt.AlignCenter | Qt.TextWordWrap, self.message)
+        if self.duration > 0 and not self.message:
             x = rect.left() + min(1., self.position / self.duration) * rect.width()
             p.setPen(QPen(QColor(c['text']), 1.5))
             p.drawLine(x, rect.top(), x, rect.bottom())

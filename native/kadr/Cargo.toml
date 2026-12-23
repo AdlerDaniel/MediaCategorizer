@@ -1,0 +1,10 @@
+[package]
+name = "kadr"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.74"
+
+[[bin]]
+name = "Kadr"
+path = "src/native/main.rs"
+

@@ -1,14 +1,17 @@
 """Separate video editor with trim controls, preview and cancellable export."""
-import time
+from .mpv_player import AVAILABLE as USE_MPV, MpvPlayer
+from .playback import PreviewSeeker, select_playable_audio
+from .preview_cache import PreviewCache, cached_preview
+from .preview_720 import PreviewFrames
 from pathlib import Path
 from fractions import Fraction
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal, QSettings
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QMediaDevices, QVideoFrame
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QMediaDevices, QVideoFrame, QVideoSink
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QDoubleSpinBox, QProgressBar, QMessageBox, QComboBox, QTabWidget, QWidget, QAbstractSpinBox
-from .ui import IconButton, ToggleSwitch
+from .ui import IconButton, ToggleSwitch, ChoiceBox
 from .ui import TimeSpinBox as QDoubleSpinBox
 from .video_preview import VideoPreview
-from .editor_widgets import ToolPanel, RatioCards, PreviewHost, ElidedLabel, field
+from .editor_widgets import RatioCards, PreviewHost, ElidedLabel, field, ZoomReset
 from .video_export import VideoExport, ExportCancelled, ExportOptions, probe, signature
 from .timeline import RangeTimeline, TimelineAssets
 
@@ -36,6 +39,7 @@ class ExportThread(QThread):
 class VideoEditor(QDialog):
     def __init__(self, path, parent=None):
         super().__init__(parent)
+        self.setObjectName('embeddedEditor')
         self.path = Path(path)
         self.expected = signature(path)
         self.info = probe(path)
@@ -43,25 +47,39 @@ class VideoEditor(QDialog):
         self.assets = None
         self.close_after_cancel = False
         self.scrubbing = False
-        self.pending_seek = None
-        self.last_seek_at = 0.0
-        self.setWindowTitle('Редактировать видео — ' + self.path.name)
-        self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
-        self.resize(1100, 800)
-        from .settings import app_config_dir
-        self.window_settings = QSettings(str(app_config_dir()/'editor-windows.ini'),QSettings.IniFormat)
-        saved = self.window_settings.value('video/geometry')
-        if saved: self.restoreGeometry(saved)
-        self.finished.connect(self.remember_window)
-
-        self.player = QMediaPlayer(self)
-        self.audio = QAudioOutput(self)
-        self.audio.setVolume(.5)
-        self.player.setAudioOutput(self.audio)
-        self.media_devices = QMediaDevices(self)
-        self.media_devices.audioOutputsChanged.connect(self.refresh_audio_device)
+        self.setWindowTitle('Изменить видео — ' + self.path.name)
+        self.resize(1100,800)
+        from .editor_widgets import Inspector
+        if USE_MPV:
+            self.player = MpvPlayer(self)
+            self.audio = self.player.audio
+            self.player.frameReady.connect(self.native_ready)
+            self.finished.connect(self.player.shutdown)
+        else:
+            self.player = QMediaPlayer(self)
+            self.player.tracksChanged.connect(lambda: select_playable_audio(self.player))
+            self.audio = QAudioOutput(self)
+            self.audio.setVolume(.5)
+            self.player.setAudioOutput(self.audio)
+        self.preview_seeker = PreviewSeeker(lambda: self.player, self)
+        self.preview_cache = PreviewCache(self)
+        self.preview_cache.ready.connect(self.optimized_preview_ready)
+        self.preview_cache.status.connect(self.preview_status)
+        self.preview_restore = None
+        self.preview_path = None
+        if not USE_MPV:
+            self.media_devices = QMediaDevices(self)
+            self.media_devices.audioOutputsChanged.connect(self.refresh_audio_device)
         self.video = VideoPreview(self.info)
-        self.player.setVideoSink(self.video.videoSink())
+        self.video.setFrameShape(self.video.Shape.NoFrame)
+        self.limit_preview = getattr(parent, 'settings', {}).get('smooth_video_preview', True)
+        self.live_frames = PreviewFrames(self)
+        if not USE_MPV:
+            self.output_sink = self.video.videoSink()
+            self.live_frames.presented.connect(self.output_sink.setVideoFrame)
+            self.input_sink = QVideoSink(self)
+            self.input_sink.videoFrameChanged.connect(self.receive_frame)
+            self.player.setVideoSink(self.input_sink)
         self.cuts = []
         self.custom_crop = ()
         self.splits = []
@@ -76,6 +94,10 @@ class VideoEditor(QDialog):
         self.player.playbackStateChanged.connect(lambda state: self.play_btn.set_playing(state == QMediaPlayer.PlayingState))
         self.range_timeline = RangeTimeline(self.info["duration"])
         self.range_timeline.frame_rate = self.frame_rate
+        self.range_timeline.has_audio = bool(self.info['audio'])
+        cached = getattr(parent, 'waveform_cache', {}).get((str(self.path), self.expected))
+        if cached and cached[0]:
+            self.range_timeline.waveform = TimelineAssets.peak_image(cached[0])
         self.range_timeline.seekRequested.connect(self.request_preview_seek)
         self.range_timeline.scrubStarted.connect(self.begin_scrub)
         self.range_timeline.scrubFinished.connect(self.end_scrub)
@@ -84,9 +106,6 @@ class VideoEditor(QDialog):
         self.timeline.sliderPressed.connect(self.begin_scrub)
         self.timeline.sliderMoved.connect(self.request_preview_seek)
         self.timeline.sliderReleased.connect(self.end_scrub)
-        self.seek_timer = QTimer(self)
-        self.seek_timer.setSingleShot(True)
-        self.seek_timer.timeout.connect(self.flush_preview_seek)
         self.player.positionChanged.connect(self.position_changed)
         self.time_label = QLabel('00:00.000')
         self.start = QDoubleSpinBox()
@@ -111,15 +130,15 @@ class VideoEditor(QDialog):
         self.volume.setAccessibleName('Громкость от 0 до 200 процентов')
         self.volume_label = QLabel('100%')
         self.volume.valueChanged.connect(self.volume_changed)
-        self.reset_btn = IconButton('undo-2', 'Сбросить')
+        self.reset_btn = IconButton('reset', 'Сбросить')
         self.reset_btn.clicked.connect(self.reset)
-        self.resolution = QComboBox()
+        self.resolution = ChoiceBox()
         for label, value in [('720p', '720'), ('1080p', '1080'), ('Исходное разрешение', 'source')]:
             self.resolution.addItem(label, value)
-        self.fps = QComboBox()
+        self.fps = ChoiceBox()
         for label, value in [('30 fps', 30), ('24 fps', 24), ('25 fps', 25), ('60 fps', 60), ('Исходная частота', 0)]:
             self.fps.addItem(label, value)
-        self.quality = QComboBox()
+        self.quality = ChoiceBox()
         for label, value in [('Сбалансированное', 'balanced'), ('Высокое качество', 'high'), ('Меньше размер', 'compact')]:
             self.quality.addItem(label, value)
         self.estimate = QLabel()
@@ -130,24 +149,27 @@ class VideoEditor(QDialog):
         self.save_btn.clicked.connect(self.save)
         self.cancel_btn = IconButton('x', 'Закрыть')
         self.cancel_btn.clicked.connect(self.cancel_or_close)
-        self.status = QLabel()
+        self.status = ElidedLabel()
         self.progress = QProgressBar()
         self.progress.hide()
         self.start.valueChanged.connect(self.update_controls)
         self.end.valueChanged.connect(self.update_controls)
-        self.tabs = ToolPanel()
+        self.tabs = Inspector()
         self.build_edit_tools()
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(12,10,12,10)
+        layout.setSpacing(5)
         header = QHBoxLayout()
         title = ElidedLabel('Видео · '+self.path.name)
         title.setObjectName('sectionTitle')
+        from .editor_widgets import ToolSymbol
+        header.addWidget(ToolSymbol('film'))
         header.addWidget(title,1)
         header.addWidget(self.reset_btn)
-        self.reset_btn.setProperty('destructive',True)
         layout.addLayout(header)
-        self.view_zoom_label = QLabel('100%')
+        self.view_zoom_label = ZoomReset(self.set_view_zoom)
         zoom_out, zoom_in = IconButton('minus','Уменьшить',compact=True), IconButton('plus','Увеличить',compact=True)
-        fit = IconButton('maximize','Вписать')
+        fit = IconButton('fit-image','Вписать')
         zoom_out.clicked.connect(lambda: self.set_view_zoom(self.video.view_zoom/1.25))
         zoom_in.clicked.connect(lambda: self.set_view_zoom(self.video.view_zoom*1.25))
         fit.clicked.connect(lambda: self.set_view_zoom(1))
@@ -171,8 +193,8 @@ class VideoEditor(QDialog):
         actions = QHBoxLayout(self.edit_toolbar)
         actions.setContentsMargins(0,0,0,0)
         self.undo_edit = IconButton('undo-2','Отменить монтаж',compact=True)
-        self.trim_left = IconButton('step-forward','Обрезать всё слева от курсора',compact=True)
-        self.trim_right = IconButton('step-back','Обрезать всё справа от курсора',compact=True)
+        self.trim_left = IconButton('trim-left','Обрезать всё слева от курсора',compact=True)
+        self.trim_right = IconButton('trim-right','Обрезать всё справа от курсора',compact=True)
         self.split_btn = IconButton('scissors','Разделить фрагмент',compact=True)
         self.delete_fragment = IconButton('trash-2','Удалить выбранный фрагмент',compact=True)
         self.mirror_btn = IconButton('flip-horizontal-2','Отразить видео',compact=True)
@@ -188,6 +210,12 @@ class VideoEditor(QDialog):
         self.crop_dialog_btn.clicked.connect(self.open_crop)
         for button in (self.undo_edit,self.trim_left,self.trim_right,self.split_btn,self.delete_fragment,self.mirror_btn,self.crop_dialog_btn):actions.addWidget(button)
         actions.addStretch()
+        # Share the row above the timeline with the preview controls.
+        self.preview_host.layout().removeWidget(self.preview_host.bar)
+        self.preview_host.bar.layout().setContentsMargins(2,0,2,0)
+        from PySide6.QtWidgets import QSizePolicy
+        self.preview_host.bar.setSizePolicy(QSizePolicy.Maximum,QSizePolicy.Fixed)
+        actions.addWidget(self.preview_host.bar,0,Qt.AlignRight)
         layout.addWidget(self.edit_toolbar)
         layout.addWidget(self.range_timeline)
         self.asset_timer = QTimer(self)
@@ -195,23 +223,95 @@ class VideoEditor(QDialog):
         self.asset_timer.setInterval(200)
         self.asset_timer.timeout.connect(self.refresh_assets)
         self.range_timeline.viewChanged.connect(lambda: self.asset_timer.start())
-        layout.addWidget(self.status)
         layout.addWidget(self.progress)
         footer = QHBoxLayout()
-        footer.addStretch()
+        footer.addWidget(self.status,1)
         footer.addWidget(self.cancel_btn)
         footer.addWidget(self.save_btn)
         layout.addLayout(footer)
         self.player.errorOccurred.connect(self.preview_error)
         self.range_timeline.rangeChanged.connect(self.range_changed)
         self.update_controls()
-        self.player.mediaStatusChanged.connect(self.warm_status)
-        self.video.videoSink().videoFrameChanged.connect(self.warm_frame)
-        self.player.setSource(QUrl.fromLocalFile(str(self.path)))
-        self.assets = TimelineAssets(self.path, self.info["duration"], bool(self.info["audio"]), self)
-        self.assets.finished.connect(self.assets_ready)
-        self.assets.start()
+        if USE_MPV:
+            # EditorLayer reparents the dialog. Acquire HWND only after that.
+            QTimer.singleShot(0, self, self.start_native)
+        else:
+            self.player.mediaStatusChanged.connect(self.warm_status)
+            self.video.videoSink().videoFrameChanged.connect(self.warm_frame)
+            self.video.videoSink().videoFrameChanged.connect(self.preview_seeker.frame_ready)
+            cached = cached_preview(self.path) if self.limit_preview and not USE_MPV else None
+            self.preview_path = cached[0] if cached else None
+            self.player.setSource(QUrl.fromLocalFile(str(self.preview_path or self.path)))
+        # Allow the first video frame to appear before competing thumbnail decoding.
+        self.asset_timer.start(500)
         self.initial_edit_state = self.edit_state()
+        self.player.playbackStateChanged.connect(self._preview_state)
+
+    def start_native(self):
+        if not self.warming_preview or self.worker:
+            return
+        self.video.attach(self.player, self.limit_preview)
+        self.player.setSource(QUrl.fromLocalFile(str(self.path)))
+
+    def native_ready(self):
+        self.warming_preview = False
+        self.video.place_surface()
+        self.player.surface.show()
+        self.preview_seeker.seek_completed()
+
+    def receive_frame(self, frame):
+        if not self.worker and not self.player.source().isEmpty():
+            self.live_frames.submit(frame, self.limit_preview, not self.scrubbing and not self.warming_preview
+                                    and self.player.playbackState() == QMediaPlayer.PlayingState)
+
+    def _preview_state(self, state):
+        if USE_MPV:
+            return
+        if state == QMediaPlayer.PausedState:
+            QTimer.singleShot(1200, self, self.request_optimized_preview)
+        elif state == QMediaPlayer.PlayingState and self.preview_cache.tasks:
+            self.preview_cache.cancel()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, 'range_timeline'):
+            self.range_timeline.setFixedHeight(112 if self.height() < 660 else 146)
+
+    def preview_status(self, text):
+        if not self.worker:
+            self.status.setText(text)
+
+    def request_optimized_preview(self):
+        if (self.limit_preview and not self.worker and not self.scrubbing and not self.warming_preview
+                and not self.preview_path and not self.player.source().isEmpty()
+                and self.player.playbackState() == QMediaPlayer.PausedState and not self.preview_cache.tasks
+                and self.preview_cache.path != self.path):
+            self.preview_cache.request(self.path)
+
+    def optimized_preview_ready(self, path, preview, info):
+        if self.worker or self.player.source().isEmpty() or self.preview_cache.path != path:
+            return
+        if self.scrubbing or self.warming_preview:
+            QTimer.singleShot(200, self, lambda: self.optimized_preview_ready(path, preview, info))
+            return
+        self.preview_path = preview
+        restore = dict(position=self.player.position(), playing=self.player.playbackState() == QMediaPlayer.PlayingState)
+        self.switch_preview_source(preview, restore)
+        self.status.setText('Просмотр до 720p · сохранение использует исходник')
+
+    def switch_preview_source(self, path, restore):
+        if hasattr(self, 'live_frames'):
+            self.live_frames.reset()
+        held_frame = self.video.videoSink().videoFrame()
+        self.preview_seeker.cancel()
+        self.preview_restore = None
+        self.warming_preview = False
+        self.player.stop()
+        self.preview_restore = restore
+        self.warming_preview = True
+        self.player.setSource(QUrl.fromLocalFile(str(path)))
+        if held_frame.isValid():
+            self.video.videoSink().setVideoFrame(held_frame)
 
     def edit_state(self):
         return (self.start.value(), self.end.value(), self.volume.value(), self.options(), tuple(self.splits))
@@ -235,30 +335,13 @@ class VideoEditor(QDialog):
 
     def end_scrub(self):
         self.scrubbing = False
-        self.seek_timer.stop()
-        self.flush_preview_seek()
+        self.preview_seeker.finish()
 
     def request_preview_seek(self, position):
-        position = int(position)
-        if not self.scrubbing:
-            self.player.setPosition(position)
-            return
-        # Coalesce rapid mouse-move events. Seeking on every event queues work
-        # in the media backend, so displayed frames can lag far behind the cursor.
-        self.pending_seek = position
-        interval_ms = 140
-        elapsed_ms = (time.monotonic() - self.last_seek_at) * 1000
-        if elapsed_ms >= interval_ms:
-            self.flush_preview_seek()
-        elif not self.seek_timer.isActive():
-            self.seek_timer.start(max(1, round(interval_ms - elapsed_ms)))
+        self.preview_seeker.request(position)
 
     def flush_preview_seek(self):
-        if self.pending_seek is None:
-            return
-        position, self.pending_seek = self.pending_seek, None
-        self.last_seek_at = time.monotonic()
-        self.player.setPosition(position)
+        self.preview_seeker.finish()
 
     def set_view_zoom(self,value):
         self.video.set_zoom(value)
@@ -270,26 +353,31 @@ class VideoEditor(QDialog):
         self.sound_layout = QVBoxLayout(sound_tab)
         crop_layout,export_layout = QVBoxLayout(crop_tab),QVBoxLayout(export_tab)
         for widget,label in ((trim_tab,'Монтаж'),(crop_tab,'Кадрирование'),(sound_tab,'Звук'),(export_tab,'Экспорт')):
-            self.tabs.addTab(widget,label)
+            widget.layout().setContentsMargins(0,0,0,0)
+            if widget is sound_tab and not self.info['audio']:
+                widget.setParent(self)
+                widget.hide()
+                continue
+            self.tabs.section(label)
+            self.tabs.column.addWidget(widget)
         def timing(label,spin,button):
             row = QHBoxLayout()
             row.setContentsMargins(0,0,0,0)
             button.compact = True
             button.refresh_size()
+            caption = QLabel(label)
+            caption.setObjectName('muted')
+            caption.setFixedWidth(max(52,caption.fontMetrics().horizontalAdvance('Начало')+4))
+            row.addWidget(caption)
             row.addWidget(spin,1)
             row.addWidget(button)
-            container = QWidget()
-            container.setLayout(row)
-            field(self.trim_layout,label,container)
-        timing('Начало диапазона',self.start,self.mark_start)
-        timing('Конец диапазона',self.end,self.mark_end)
-        hint = QLabel('Выберите фрагмент на таймлайне. Инструменты монтажа расположены над ним.')
-        hint.setWordWrap(True)
-        self.trim_layout.addWidget(hint)
-        self.rotation,self.crop_ratio = QComboBox(),QComboBox()
+            self.trim_layout.addLayout(row)
+        timing('Начало',self.start,self.mark_start)
+        timing('Конец',self.end,self.mark_end)
+        self.rotation,self.crop_ratio = ChoiceBox(),ChoiceBox()
         for angle in (0,90,180,270):
             self.rotation.addItem(f'{angle}°',angle)
-        for label,value in (('Исходный',''),('16:9','16:9'),('9:16','9:16'),('1:1','1:1')):
+        for label,value in (('Исходный',''),('16:9','16:9'),('9:16','9:16'),('1:1','1:1'),('2:3','2:3'),('3:2','3:2'),('4:3','4:3'),('4:5','4:5'),('3:4','3:4')):
             self.crop_ratio.addItem(label,value)
         self.crop_ratio.setParent(self)
         self.crop_ratio.hide()
@@ -298,25 +386,28 @@ class VideoEditor(QDialog):
             button.clicked.connect(self.clear_custom_crop)
         crop_layout.addWidget(self.ratio_cards)
         field(crop_layout,'Поворот',self.rotation)
-        self.mirror = ToggleSwitch('Отразить ↔')
+        self.mirror = ToggleSwitch('Отразить по горизонтали')
         crop_layout.addWidget(self.mirror)
         crop_button = IconButton('crop','Настроить рамку…')
         crop_button.clicked.connect(self.open_crop)
         crop_layout.addWidget(crop_button)
-        note = QLabel('Выберите формат или настройте рамку перетаскиванием границ.')
-        note.setWordWrap(True)
-        crop_layout.addWidget(note)
         self.normalize = ToggleSwitch('Нормализация звука')
         self.sound_layout.addWidget(self.normalize)
-        field(self.sound_layout,'Громкость',self.volume)
-        self.sound_layout.addWidget(self.volume_label)
-        note = QLabel('Нормализация и ограничение пиков применяются при сохранении. Предпросмотр: исходный звук с ручной громкостью.')
+        sound_row = QHBoxLayout()
+        sound_row.addWidget(QLabel('Громкость'))
+        sound_row.addStretch()
+        sound_row.addWidget(self.volume_label)
+        self.sound_layout.addLayout(sound_row)
+        self.sound_layout.addWidget(self.volume)
+        note = QLabel('Нормализация применяется при сохранении.')
+        note.setObjectName('muted')
         note.setWordWrap(True)
         self.sound_layout.addWidget(note)
         for label,widget in (('Разрешение',self.resolution),('Частота кадров',self.fps),('Качество',self.quality)):
             field(export_layout,label,widget)
         export_layout.addWidget(self.estimate)
-        note = QLabel('Сохранение заменит исходное видео после проверки результата.')
+        note = QLabel('После проверки видео заменит оригинал.')
+        note.setObjectName('muted')
         note.setWordWrap(True)
         export_layout.addWidget(note)
         self.rotation.currentIndexChanged.connect(self.clear_custom_crop)
@@ -325,13 +416,10 @@ class VideoEditor(QDialog):
         self.normalize.toggled.connect(self.update_controls)
 
     def step_frame(self, direction):
+        self.preview_seeker.cancel()
         self.player.pause()
         frame = round(self.player.position()/1000*self.frame_rate)+direction
         self.player.setPosition(round(max(0, min(self.info['duration'], frame/self.frame_rate))*1000))
-
-    def remember_window(self, *args):
-        self.window_settings.setValue('video/geometry',self.saveGeometry())
-        self.window_settings.sync()
 
     def clear_custom_crop(self):
         self.custom_crop=()
@@ -342,16 +430,40 @@ class VideoEditor(QDialog):
         from PySide6.QtGui import QTransform
         self.player.pause()
         # Qt toImage already applies frame/surface presentation rotation.
-        image=self.video.videoSink().videoFrame().toImage()
+        image=self.player.snapshot() if USE_MPV else self.video.videoSink().videoFrame().toImage()
         if image.isNull():
             self.status.setText('Кадр ещё загружается. Попробуйте через секунду.')
             return
-        image=image.scaled(round(self.info["width"]),round(self.info["height"]),Qt.IgnoreAspectRatio,Qt.SmoothTransformation)
-        image=image.transformed(QTransform().rotate(self.rotation.currentData()))
+        # mpv's video screenshot already includes the user rotation.
+        w, h = round(self.info["width"]), round(self.info["height"])
+        if USE_MPV and self.rotation.currentData() % 180:
+            w, h = h, w
+        image=image.scaled(w,h,Qt.IgnoreAspectRatio,Qt.SmoothTransformation)
+        if not USE_MPV:
+            image=image.transformed(QTransform().rotate(self.rotation.currentData()))
         if self.mirror.isChecked():image=image.flipped(Qt.Horizontal)
         dialog=VideoCropDialog(image,self.custom_crop,self)
-        if dialog.exec()==QDialog.Accepted:
-            self.custom_crop=dialog.crop_rect()
+        if not self.custom_crop and self.crop_ratio.currentData():
+            dialog.ratios.setCurrentText(self.crop_ratio.currentText())
+        from .editor_widgets import EditorLayer
+        if USE_MPV:
+            self.video.clip.hide()
+        layer = EditorLayer(self,dialog)
+        self.crop_editor = dialog
+        blocked = [w for w in self.findChildren(QWidget,options=Qt.FindDirectChildrenOnly)
+                   if w is not layer and w.isEnabled()]
+        try:
+            for widget in blocked:
+                widget.setEnabled(False)
+            if layer.run()==QDialog.Accepted:
+                self.crop_ratio.setCurrentIndex(0)
+                self.custom_crop=dialog.crop_rect()
+        finally:
+            if USE_MPV:
+                self.video.clip.show()
+            self.crop_editor = None
+            for widget in blocked:
+                widget.setEnabled(True)
             self.update_controls()
 
     def remember_montage(self):
@@ -392,6 +504,17 @@ class VideoEditor(QDialog):
         self.update_controls()
 
     def warm_frame(self, frame):
+        if self.preview_restore:
+            if self.preview_restore.get('started') and frame.isValid():
+                if frame.startTime() / 1000 >= self.preview_restore['position'] - 80:
+                    playing = self.preview_restore['playing']
+                    position = self.preview_restore['position']
+                    self.preview_restore = None
+                    self.warming_preview = False
+                    if not playing:
+                        self.player.pause()
+                        self.player.setPosition(position)
+            return
         if self.warming_preview and frame.isValid():
             self.warming_preview=False
             QTimer.singleShot(0,self,self.finish_warm_preview)
@@ -403,19 +526,38 @@ class VideoEditor(QDialog):
         self.audio.setMuted(False)
 
     def warm_status(self, status):
-        if self.warming_preview and status==QMediaPlayer.LoadedMedia:
+        if self.preview_restore and status == QMediaPlayer.LoadingMedia:
+            self.preview_restore["loading"] = True
+        if self.preview_restore and self.preview_restore.get("loading") and not self.preview_restore.get("started") and status == QMediaPlayer.LoadedMedia:
+            self.preview_restore["started"] = True
+            self.player.setPosition(self.preview_restore["position"])
+            self.player.play()
+        if not self.preview_restore and self.warming_preview and status==QMediaPlayer.LoadedMedia:
             self.audio.setMuted(True)
             self.player.play()
 
     def refresh_assets(self):
         if self.worker:return
+        if self.scrubbing or self.warming_preview:
+            self.asset_timer.start(300)
+            return
         if self.assets and self.assets.isRunning():
+            t = self.range_timeline
+            if (self.assets.offset == t.offset and self.assets.span == t.duration/t.zoom
+                    and not self.assets.stopped):
+                # Resizing keeps the same time range. Finish the current strip.
+                return
             self.assets.stop()
             self.asset_timer.start()
             return
-        if self.assets:self.assets.deleteLater()
-        t=self.range_timeline
-        self.assets=TimelineAssets(self.path,self.info['duration'],bool(self.info['audio']) and self.range_timeline.waveform.isNull(),self,offset=t.offset,span=t.duration/t.zoom,count=max(8,min(64,round(t.width()/max(24,((t.height()-56)*.56)*(self.info['width']/self.info['height'])))+2)))
+        if self.assets:
+            self.assets.deleteLater()
+        t = self.range_timeline
+        count = round(t.width()/t.tile_width(self.info['width']/self.info['height']))+2
+        self.assets = TimelineAssets(self.path, self.info['duration'], t.has_audio and t.waveform.isNull(),
+                                     self, offset=t.offset, span=t.duration/t.zoom, count=max(8,min(80,count)),
+                                     stream=self.info['stream'])
+        self.assets.decoded.connect(self.show_decoded)
         self.assets.finished.connect(self.assets_ready)
         self.assets.start()
 
@@ -428,18 +570,39 @@ class VideoEditor(QDialog):
         self.end.blockSignals(False)
         self.update_controls()
 
+    def show_decoded(self, images, waveform):
+        job = self.sender()
+        if job is None or job is not self.assets or job.stopped:
+            return
+        t = self.range_timeline
+        if not waveform.isNull():
+            t.waveform = waveform
+        # Keep a complete strip during a resize until its replacement is ready.
+        if images and (not t.images or t.image_count or t.image_offset != job.offset or t.image_span != job.span):
+            t.images, t.image_count = images, job.count
+            t.image_offset, t.image_span = job.offset, job.span
+        t.update()
+
     def assets_ready(self):
-        if self.assets:
-            self.range_timeline.images = self.assets.images
-            self.range_timeline.image_offset = self.assets.offset
-            self.range_timeline.image_span = self.assets.span
-            if not self.assets.waveform.isNull():
-                self.range_timeline.waveform = self.assets.waveform
-            self.range_timeline.update()
+        job = self.sender()
+        if job is None or job is not self.assets or job.stopped:
+            return
+        if job.images:
+            self.range_timeline.images = job.images
+            self.range_timeline.image_count = job.count if len(job.images) < job.count-1 else 0
+            self.range_timeline.image_offset = job.offset
+            self.range_timeline.image_span = job.span
+        if not job.waveform.isNull():
+            self.range_timeline.waveform = job.waveform
+        self.range_timeline.update()
 
     def stop_assets(self):
+        self.live_frames.reset()
+        self.preview_cache.cancel()
+        self.preview_restore = None
+        self.preview_seeker.cancel()
         self.asset_timer.stop()
-        if self.assets and self.assets.isRunning():
+        if self.assets:
             self.assets.stop()
             self.assets.wait()
 
@@ -448,6 +611,12 @@ class VideoEditor(QDialog):
         super().accept()
 
     def preview_error(self, error, message):
+        if self.preview_path and not self.worker:
+            self.preview_path = None
+            restore = dict(position=self.player.position(), playing=False)
+            self.switch_preview_source(self.path, restore)
+            self.status.setText('Кэш перемотки недоступен. Просмотр до 720p остаётся включён.')
+            return
         if not self.worker:
             self.status.setText('Предпросмотр недоступен: ' + message + '. Можно сохранить выбранный отрезок.')
 
@@ -474,13 +643,21 @@ class VideoEditor(QDialog):
         self.estimate.setToolTip("Ориентировочный размер: зависит от содержимого и контейнера")
         self.cancel_btn.setText('Отменить сохранение' if busy else 'Закрыть')
         if not busy:
-            sound = ('Нормализация при сохранении.' if options.normalize else '0% — без звука, 100% — исходная громкость.') if self.info['audio'] else 'В видео нет звуковой дорожки.'
+            self.update_summary(duration)
+
+    def update_summary(self, duration=None):
+        if duration is not None:
+            self._cut_duration = duration
+        if not self.worker:
+            duration = self._cut_duration
+            sound = ('Нормализация звука' if self.normalize.isChecked() else f'Громкость {self.volume.value()}%') if self.info['audio'] else 'Без звука'
             self.status.setText(f'Останется {max(0, duration):.3f} с. ' + sound)
 
     def volume_changed(self, value):
         self.volume_label.setText(f'{value}%')
-        # Preview has 6 dB of headroom so 200% is audible, not clamped at 100%.
-        self.audio.setVolume(value/200)
+        # Only the Qt backend needs reserved headroom above unity.
+        self.audio.setVolume(value / (100 if USE_MPV else 200))
+        self.update_summary()
 
     def position_changed(self, value):
         self.range_timeline.set_position(value)
@@ -499,6 +676,7 @@ class VideoEditor(QDialog):
                     return
 
     def toggle_play(self):
+        self.preview_seeker.finish()
         if self.player.playbackState() == QMediaPlayer.PlayingState:
             self.player.pause()
         else:
@@ -550,7 +728,9 @@ class VideoEditor(QDialog):
             return
         self.update_controls()
         self.warming_preview=True
-        self.player.setSource(QUrl.fromLocalFile(str(self.path)))
+        cached = cached_preview(self.path) if self.limit_preview and not USE_MPV else None
+        self.preview_path = cached[0] if cached else None
+        self.player.setSource(QUrl.fromLocalFile(str(self.preview_path or self.path)))
         if worker.error:
             QMessageBox.warning(self, 'Не удалось сохранить видео', worker.error)
         else:

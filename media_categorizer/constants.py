@@ -1,11 +1,11 @@
 from collections import OrderedDict
 
-APP_VERSION = "6.7.1"
-APP_NAME = "Media Categorizer"
+APP_VERSION = "7.0.1"
+APP_NAME = "Контент менеджер"
 APP_FOLDER = "MediaCategorizer"
 
 IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff"
+    ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic", ".heif"
 }
 VIDEO_EXTENSIONS = {
     ".mp4", ".mov", ".mkv", ".avi", ".wmv", ".m4v", ".webm", ".mpeg", ".mpg"

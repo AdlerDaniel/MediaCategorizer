@@ -1,0 +1,190 @@
+{
+  "package": "@radix-ui/colors",
+  "version": "3.0.0",
+  "tarball": "https://registry.npmjs.org/@radix-ui/colors/-/colors-3.0.0.tgz",
+  "integrity": "sha512-FUOsGBkHrYJwCSEtWRCIfQbZG7q1e6DgxCIOe1SUQzDe/7rXXeA47s8yCn6fuTNQAj1Zq4oTFi9Yjp3wzElcxg==",
+  "source": "https://github.com/radix-ui/colors",
+  "guidance": "https://www.radix-ui.com/colors/docs/palette-composition/understanding-the-scale",
+  "scales": {
+    "violet": {
+      "light": [
+        "#fdfcfe",
+        "#faf8ff",
+        "#f4f0fe",
+        "#ebe4ff",
+        "#e1d9ff",
+        "#d4cafe",
+        "#c2b5f5",
+        "#aa99ec",
+        "#6e56cf",
+        "#654dc4",
+        "#6550b9",
+        "#2f265f"
+      ],
+      "dark": [
+        "#14121f",
+        "#1b1525",
+        "#291f43",
+        "#33255b",
+        "#3c2e69",
+        "#473876",
+        "#56468b",
+        "#6958ad",
+        "#6e56cf",
+        "#7d66d9",
+        "#baa7ff",
+        "#e2ddfe"
+      ]
+    },
+    "brown": {
+      "light": [
+        "#fefdfc",
+        "#fcf9f6",
+        "#f6eee7",
+        "#f0e4d9",
+        "#ebdaca",
+        "#e4cdb7",
+        "#dcbc9f",
+        "#cea37e",
+        "#ad7f58",
+        "#a07553",
+        "#815e46",
+        "#3e332e"
+      ],
+      "dark": [
+        "#12110f",
+        "#1c1816",
+        "#28211d",
+        "#322922",
+        "#3e3128",
+        "#4d3c2f",
+        "#614a39",
+        "#7c5f46",
+        "#ad7f58",
+        "#b88c67",
+        "#dbb594",
+        "#f2e1ca"
+      ]
+    },
+    "tomato": {
+      "light": [
+        "#fffcfc",
+        "#fff8f7",
+        "#feebe7",
+        "#ffdcd3",
+        "#ffcdc2",
+        "#fdbdaf",
+        "#f5a898",
+        "#ec8e7b",
+        "#e54d2e",
+        "#dd4425",
+        "#d13415",
+        "#5c271f"
+      ],
+      "dark": [
+        "#181111",
+        "#1f1513",
+        "#391714",
+        "#4e1511",
+        "#5e1c16",
+        "#6e2920",
+        "#853a2d",
+        "#ac4d39",
+        "#e54d2e",
+        "#ec6142",
+        "#ff977d",
+        "#fbd3cb"
+      ]
+    },
+    "blue": {
+      "light": [
+        "#fbfdff",
+        "#f4faff",
+        "#e6f4fe",
+        "#d5efff",
+        "#c2e5ff",
+        "#acd8fc",
+        "#8ec8f6",
+        "#5eb1ef",
+        "#0090ff",
+        "#0588f0",
+        "#0d74ce",
+        "#113264"
+      ],
+      "dark": [
+        "#0d1520",
+        "#111927",
+        "#0d2847",
+        "#003362",
+        "#004074",
+        "#104d87",
+        "#205d9e",
+        "#2870bd",
+        "#0090ff",
+        "#3b9eff",
+        "#70b8ff",
+        "#c2e6ff"
+      ]
+    },
+    "jade": {
+      "light": [
+        "#fbfefd",
+        "#f4fbf7",
+        "#e6f7ed",
+        "#d6f1e3",
+        "#c3e9d7",
+        "#acdec8",
+        "#8bceb6",
+        "#56ba9f",
+        "#29a383",
+        "#26997b",
+        "#208368",
+        "#1d3b31"
+      ],
+      "dark": [
+        "#0d1512",
+        "#121c18",
+        "#0f2e22",
+        "#0b3b2c",
+        "#114837",
+        "#1b5745",
+        "#246854",
+        "#2a7e68",
+        "#29a383",
+        "#27b08b",
+        "#1fd8a4",
+        "#adf0d4"
+      ]
+    },
+    "amber": {
+      "light": [
+        "#fefdfb",
+        "#fefbe9",
+        "#fff7c2",
+        "#ffee9c",
+        "#fbe577",
+        "#f3d673",
+        "#e9c162",
+        "#e2a336",
+        "#ffc53d",
+        "#ffba18",
+        "#ab6400",
+        "#4f3422"
+      ],
+      "dark": [
+        "#16120c",
+        "#1d180f",
+        "#302008",
+        "#3f2700",
+        "#4d3000",
+        "#5c3d05",
+        "#714f19",
+        "#8f6424",
+        "#ffc53d",
+        "#ffd60a",
+        "#ffca16",
+        "#ffe7b3"
+      ]
+    }
+  }
+}

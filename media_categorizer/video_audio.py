@@ -1,10 +1,8 @@
 """Bounded audio previews and lossless, validated removal of audio tracks."""
-import array
 import math
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -14,12 +12,33 @@ from .video_export import CREATE_FLAGS, VideoExport, encoding, probe, signature,
 
 
 class AudioWaveform(VideoExport):
+    def _probe_process(self, args, *, capture_output, timeout, creationflags):
+        self.check_cancelled()
+        self.process = process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                  stdin=subprocess.DEVNULL, creationflags=creationflags)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                self.check_cancelled()
+                try:
+                    stdout, stderr = process.communicate(timeout=.1)
+                    self.check_cancelled()
+                    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate()
+            self.process = None
+
     def run(self, path, expected, bins=2048, partial=None):
         path = Path(path)
         self.check_cancelled()
         if signature(path) != expected:
             raise ValueError('Видео изменилось во время загрузки аудиограммы.')
-        info = probe(path)
+        info = probe(path, runner=self._probe_process)
         self.check_cancelled()
         if not info['audio']:
             return (), info['duration']
@@ -28,45 +47,36 @@ class AudioWaveform(VideoExport):
         rate = max(8000, min(192000, int(track.get('sample_rate') or 48000)))
         samples_per_bin = max(1, math.ceil(info['duration'] * rate / bins))
         peaks = [0.] * bins
-        frame = 0
+        completed = 0
         last_emitted, last_update = 0, 0.
         video_start = float(info['stream'].get('start_time') or 0)
-        args = [tool('ffmpeg'), '-hide_banner', '-nostdin', '-v', 'error', '-copyts', '-i', str(path),
+        args = [tool('ffmpeg'), '-hide_banner', '-nostdin', '-v', 'error', '-threads', '1', '-copyts', '-i', str(path),
                 '-map', '0:' + str(track['index']), '-vn', '-af',
-                f'asetpts=PTS-{video_start:.9f}/TB,aresample={rate}:async=1:first_pts=0',
-                '-t', str(info['duration']), '-ac', str(channels), '-f', 'f32le', 'pipe:1']
+                f'asetpts=PTS-{video_start:.9f}/TB,aresample={rate}:async=1:first_pts=0,'
+                f'atrim=duration={info["duration"]},asetnsamples=n={samples_per_bin}:p=0,'
+                'astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,'
+                'ametadata=mode=print:key=lavfi.astats.Overall.Peak_level:file=-:direct=1',
+                '-ac', str(channels), '-threads', '1', '-filter_threads', '1', '-f', 'null', '-']
         try:
             with tempfile.TemporaryFile() as errors:
                 self.process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=errors,
                                                 stdin=subprocess.DEVNULL, creationflags=CREATE_FLAGS)
                 if self.cancelled.is_set():
                     self.cancel()
-                remainder = b''
-                while True:
+                # Let FFmpeg calculate exact peaks across all channels. Moving
+                # millions of PCM samples through Python competes for the GIL
+                # with native-video callbacks, especially at 60 fps / 3x.
+                for line in self.process.stdout:
                     self.check_cancelled()
-                    chunk = self.process.stdout.read(65536)
-                    if not chunk:
-                        break
-                    chunk = remainder + chunk
-                    size = len(chunk) // (4 * channels) * (4 * channels)
-                    remainder = chunk[size:]
-                    values = array.array('f')
-                    values.frombytes(chunk[:size])
-                    if sys.byteorder != 'little':
-                        values.byteswap()
-                    offset = 0
-                    while offset < len(values):
-                        bucket = min(bins - 1, frame // samples_per_bin)
-                        count = min(len(values) - offset,
-                                    (samples_per_bin - frame % samples_per_bin) * channels)
-                        peak = max(map(abs, values[offset:offset + count]), default=0.)
-                        if math.isfinite(peak):
-                            peaks[bucket] = max(peaks[bucket], min(1., peak))
-                        frame += count // channels
-                        offset += count
-                    completed = min(bins, frame // samples_per_bin)
+                    if not line.startswith(b'lavfi.astats.Overall.Peak_level='):
+                        continue
+                    level = float(line.split(b'=', 1)[1])
+                    peak = min(1., 10 ** (level / 20)) if math.isfinite(level) else 0.
+                    bucket = min(bins - 1, completed)
+                    peaks[bucket] = max(peaks[bucket], peak)
+                    completed += 1
                     now = time.monotonic()
-                    if partial and completed > last_emitted and now - last_update >= .04:
+                    if partial and completed < bins and completed > last_emitted and now - last_update >= .04:
                         partial(tuple(peaks[:completed]), info['duration'], bins)
                         last_emitted, last_update = completed, now
                 code = self.process.wait()
@@ -108,26 +118,7 @@ class RemoveAudio(VideoExport):
             if mux in ('mp4', 'mov'):
                 args += ['-movflags', '+faststart']
             args += ['-f', mux, str(temporary)]
-            with tempfile.TemporaryFile() as errors:
-                self.check_cancelled()
-                self.process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=errors,
-                                                stdin=subprocess.DEVNULL, creationflags=CREATE_FLAGS,
-                                                text=True, encoding='utf-8')
-                if self.cancelled.is_set():
-                    self.cancel()
-                for line in self.process.stdout:
-                    if line.startswith('out_time_us='):
-                        try:
-                            progress(min(94, max(0, int(float(line.split('=')[1]) / (info['duration'] * 1000000) * 94))))
-                        except ValueError:
-                            pass
-                code = self.process.wait()
-                self.process.stdout.close()
-                self.check_cancelled()
-                if code:
-                    errors.seek(0, 2)
-                    errors.seek(max(0, errors.tell() - 3000))
-                    raise OSError(errors.read().decode('utf-8', errors='replace'))
+            self.encode(args, info['duration'], progress, 94)
             progress(96)
             result = probe(temporary)
             before, after = info['stream'], result['stream']
@@ -148,10 +139,6 @@ class RemoveAudio(VideoExport):
             progress(100)
             return result
         finally:
-            if self.process is not None and self.process.poll() is None:
-                self.process.kill()
-                self.process.wait()
-            self.process = None
             temporary.unlink(missing_ok=True)
 
 
@@ -179,10 +166,10 @@ class WaveformTask(QRunnable):
 
 
 class RemoveAudioTask(QRunnable):
-    def __init__(self, path, expected):
+    def __init__(self, path, expected, job=None):
         super().__init__()
         self.path, self.expected = Path(path), expected
-        self.job = RemoveAudio()
+        self.job = job or RemoveAudio()
         self.signals = AudioTaskSignals()
 
     def run(self):

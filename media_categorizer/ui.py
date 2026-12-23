@@ -7,12 +7,31 @@ from xml.sax.saxutils import quoteattr
 from PySide6.QtCore import Qt, QSize, QRectF, QEvent, QObject
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap, QFont
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QApplication, QPushButton, QWidget, QSpinBox, QDoubleSpinBox, QStyleOptionSpinBox, QStyle, QAbstractSpinBox
+from PySide6.QtWidgets import QComboBox, QApplication, QPushButton, QWidget, QSpinBox, QDoubleSpinBox, QStyleOptionSpinBox, QStyle, QAbstractSpinBox
 
 UI_SIZES = {'compact': ('Компактный', .9), 'normal': ('Обычный', 1.), 'large': ('Крупный', 1.2)}
 
 def ui_scale():
     return UI_SIZES.get(QApplication.instance().property('ui_size'), UI_SIZES['normal'])[1]
+
+
+class ChoiceBox(QComboBox):
+    """Draw our chevron instead of relying on the platform combo arrow."""
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.setStyleSheet('QComboBox::down-arrow { image: none; width:0; height:0; }')
+
+    def paintEvent(self,event):
+        super().paintEvent(event)
+        theme = QApplication.instance().property('theme') or 'dark'
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        from PySide6.QtGui import QPen
+        painter.setPen(QPen(QColor(COLORS[theme]['muted']),1.5,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
+        x,y = self.width()-14,self.height()//2
+        painter.drawLine(x-3,y-1,x,y+2)
+        painter.drawLine(x,y+2,x+3,y-1)
+        painter.end()
 
 
 class SpinMarks:
@@ -48,16 +67,12 @@ class TimeSpinBox(DecimalSpinBox):
         return self.locale().toString(value,'f',3)
 
 NODES = json.loads((Path(__file__).parent / 'assets/icons.json').read_text())
-COLORS = {
-    'dark': dict(bg='#11151d', panel='#1b2230', hover='#283449', text='#edf2fa', muted='#9aaac1', border='#344158', accent='#739cff', selected='#293f68', canvas='#0b1018'),
-    'light': dict(bg='#f1f4f9', panel='#ffffff', hover='#e9effa', text='#202d43', muted='#60718b', border='#ccd6e5', accent='#315ed1', selected='#dfe9ff', canvas='#e4eaf3'),
-    'green': dict(bg='#101914', panel='#1b2b22', hover='#294234', text='#edf7f0', muted='#a4bcae', border='#3d5b49', accent='#82d9a2', selected='#294d38', canvas='#0a120d'),
-    'brown': dict(bg='#1b1511', panel='#2c221b', hover='#46352a', text='#f8f0e8', muted='#c3ad99', border='#614937', accent='#dda877', selected='#513824', canvas='#120d09'),
-    'yellow': dict(bg='#19180e', panel='#2b2918', hover='#434024', text='#faf6de', muted='#c1bc91', border='#5c5731', accent='#e5cc68', selected='#4d451d', canvas='#111007'),
-    'purple': dict(bg='#18121e', panel='#292034', hover='#40304f', text='#f5edfa', muted='#baa7ca', border='#564267', accent='#c8a0f0', selected='#47305e', canvas='#100b16'),
-}
-THEME_NAMES = {'dark': 'Тёмно-синяя', 'green': 'Тёмно-зелёная', 'brown': 'Тёмно-коричневая',
-               'yellow': 'Тёмно-жёлтая', 'purple': 'Тёмно-фиолетовая', 'light': 'Светлая'}
+from .sounder_themes import COLORS, THEME_NAMES, normalize_theme
+
+def is_light_theme(theme=None):
+    theme = theme or QApplication.instance().property('theme') or 'dark'
+    return QColor(COLORS.get(theme, COLORS['dark'])['bg']).lightness() > 127
+
 
 def theme_window_frame(widget):
     if sys.platform != 'win32' or not widget.isWindow() or not widget.testAttribute(Qt.WA_WState_Created):
@@ -67,7 +82,7 @@ def theme_window_frame(widget):
     colors = COLORS[theme]
     handle = ctypes.c_void_p(int(widget.winId()))
     setter = ctypes.windll.dwmapi.DwmSetWindowAttribute
-    dark = ctypes.c_int(theme != 'light')
+    dark = ctypes.c_int(not is_light_theme(theme))
     setter(handle, 20, ctypes.byref(dark), ctypes.sizeof(dark))
     # Caption colors are supported on Windows 11; Windows 10 retains its dark/light frame.
     for attribute, key in ((34, 'border'), (35, 'bg'), (36, 'text')):
@@ -93,6 +108,16 @@ def icon(name, color):
     return QIcon(pix)
 
 class IconButton(QPushButton):
+    def event(self, event):
+        if (event.type() == QEvent.DynamicPropertyChange and
+                event.propertyName() == b'primary' and hasattr(self, 'icon_name')):
+            self.refresh_icon()
+            if self.testAttribute(Qt.WA_WState_Polished):
+                self.style().unpolish(self)
+                self.style().polish(self)
+                self.update()
+        return super().event(event)
+
     def __init__(self, name, label, parent=None, compact=False):
         super().__init__('' if compact else label, parent)
         self.icon_name = name
@@ -124,7 +149,11 @@ class IconButton(QPushButton):
 
     def refresh_icon(self):
         theme = QApplication.instance().property('theme') or 'dark'
-        self.setIcon(icon(self.icon_name, COLORS[theme]['text']))
+        c = COLORS[theme]
+        mark = icon(self.icon_name, c['on_accent'] if self.property('primary') else c['icon'])
+        if self.property('primary'):
+            mark.addPixmap(icon(self.icon_name,c['disabled']).pixmap(32,32),QIcon.Disabled)
+        self.setIcon(mark)
         self.refresh_size()
 
     def set_playing(self, playing):
@@ -181,7 +210,7 @@ def apply_theme(theme, size=None, labels=None):
     if labels is not None:
         app.setProperty('icon_labels', bool(labels))
     app.setAttribute(Qt.AA_DontUseNativeDialogs, True)
-    theme = theme if theme in COLORS else 'dark'
+    theme = normalize_theme(theme)
     app.setProperty('theme', theme)
     if not hasattr(app, '_theme_windows'):
         app._theme_windows = ThemeWindows(app)
@@ -190,7 +219,7 @@ def apply_theme(theme, size=None, labels=None):
     app.setFont(QFont('Segoe UI', round(10*ui_scale())))
     c = COLORS[theme]
     palette = QPalette()
-    for role, key in [(QPalette.Window,'bg'), (QPalette.WindowText,'text'), (QPalette.Base,'panel'), (QPalette.AlternateBase,'bg'), (QPalette.Text,'text'), (QPalette.Button,'panel'), (QPalette.ButtonText,'text'), (QPalette.Highlight,'accent'), (QPalette.HighlightedText,'panel'), (QPalette.ToolTipBase,'panel'), (QPalette.ToolTipText,'text')]:
+    for role, key in [(QPalette.Window,'bg'), (QPalette.WindowText,'text'), (QPalette.Base,'surface'), (QPalette.AlternateBase,'bg'), (QPalette.Text,'text'), (QPalette.Button,'panel'), (QPalette.ButtonText,'text'), (QPalette.Highlight,'selected'), (QPalette.HighlightedText,'text'), (QPalette.ToolTipBase,'panel'), (QPalette.ToolTipText,'text')]:
         palette.setColor(role, QColor(c[key]))
     for role in (QPalette.Light, QPalette.Midlight, QPalette.Mid, QPalette.Dark, QPalette.Shadow):
         palette.setColor(role, QColor(c['border']))
@@ -204,15 +233,56 @@ def apply_theme(theme, size=None, labels=None):
     stylesheet = '''
         QWidget { color: %(text)s; font-family: "Segoe UI"; font-size: 13px; }
         QMainWindow, QDialog { background: %(bg)s; border: none; }
-        QPushButton { background: %(panel)s; border: 1px solid %(border)s; border-radius: 8px; padding: 8px 12px; }
+        QPushButton { background: %(surface)s; border: 1px solid %(border)s; border-radius: 8px; padding: 8px 12px; }
         QPushButton:hover { background: %(hover)s; border-color: %(accent)s; }
         QPushButton:pressed, QPushButton:checked { background: %(selected)s; border-color: %(accent)s; }
         QPushButton:focus { border: 2px solid %(accent)s; }
         QPushButton:disabled { color: %(muted)s; background: %(bg)s; }
-        QPushButton[primary="true"] { background: %(selected)s; border-color: %(accent)s; font-weight: 600; }
+        QPushButton[primary="true"] { background: %(accent)s; color: %(on_accent)s; border-color: %(accent)s; font-weight: 600; }
+        QPushButton[primary="true"]:hover { background: %(accent_hover)s; }
         QPushButton[destructive="true"] { border-style: dashed; color: %(text)s; }
         QPushButton[destructive="true"]:hover { border-color: %(accent)s; background: %(selected)s; }
         QPushButton::menu-indicator { subcontrol-origin: padding; subcontrol-position: right center; width: 10px; }
+        QWidget#commandRail, QWidget#inspector { background: %(bg)s; }
+        QPushButton#navArrow { border: 0; background: %(panel)s; padding: 0; }
+        QPushButton#navArrow:hover { background: %(hover)s; }
+        QPushButton#navArrow:disabled { background: transparent; }
+        QWidget#editorLayer { background: %(bg)s; }
+        QDialog#embeddedEditor { background: %(bg)s; border-radius: 14px; }
+        QWidget#commandRail QPushButton, QDialog#embeddedEditor QPushButton, QDialog#workspaceSettings QPushButton {
+            background: %(surface)s; border: 1px solid transparent; border-radius: 9px;
+            padding: 0 7px; min-height: 36px; max-height: 36px;
+        }
+        QWidget#commandRail QPushButton:hover, QDialog#embeddedEditor QPushButton:hover, QDialog#workspaceSettings QPushButton:hover {
+            background: %(hover)s;
+        }
+        QWidget#commandRail QPushButton:focus, QDialog#embeddedEditor QPushButton:focus, QDialog#workspaceSettings QPushButton:focus {
+            border-color: %(accent)s;
+        }
+        QWidget#commandRail QPushButton:pressed, QDialog#embeddedEditor QPushButton:pressed, QDialog#embeddedEditor QPushButton:checked {
+            background: %(selected)s; border-color: %(accent)s;
+        }
+        QWidget#commandRail QPushButton[primary="true"], QDialog#embeddedEditor QPushButton[primary="true"], QDialog#workspaceSettings QPushButton[primary="true"] {
+            background: %(accent)s; color: %(on_accent)s; font-weight: 600;
+        }
+        QWidget#commandRail QPushButton[primary="true"]:hover, QDialog#embeddedEditor QPushButton[primary="true"]:hover,
+        QDialog#workspaceSettings QPushButton[primary="true"]:hover { background: %(accent_hover)s; }
+        QWidget#commandRail QPushButton:disabled, QDialog#embeddedEditor QPushButton:disabled,
+        QWidget#commandRail QPushButton[primary="true"]:disabled, QDialog#embeddedEditor QPushButton[primary="true"]:disabled {
+            background: %(panel)s; color: %(disabled)s; border-color: transparent;
+        }
+        QWidget#commandRail QComboBox, QDialog#embeddedEditor QComboBox, QDialog#embeddedEditor QSpinBox,
+        QDialog#embeddedEditor QDoubleSpinBox, QDialog#workspaceSettings QComboBox, QDialog#workspaceSettings QSpinBox {
+            background: %(surface)s; border: 1px solid transparent; border-radius: 8px; padding: 0 7px;
+            min-height: 36px; max-height: 36px;
+        }
+        QDialog#embeddedEditor QAbstractSpinBox::up-button, QDialog#embeddedEditor QAbstractSpinBox::down-button,
+        QDialog#workspaceSettings QAbstractSpinBox::up-button, QDialog#workspaceSettings QAbstractSpinBox::down-button {
+            background: transparent; border: none;
+        }
+        QDialog#embeddedEditor QAbstractSpinBox::up-button:hover, QDialog#embeddedEditor QAbstractSpinBox::down-button:hover {
+            background: %(hover)s;
+        }
         QLabel#sectionTitle { font-size: 16px; font-weight: 600; }
         QFrame#floatingBar { background: %(panel)s; border: 1px solid %(border)s; border-radius: 12px; }
         QStackedWidget#toolPanel { background: %(panel)s; border-radius: 10px; }
@@ -220,18 +290,24 @@ def apply_theme(theme, size=None, labels=None):
         QLabel#muted { color: %(muted)s; }
         QGroupBox { background: %(panel)s; border: 1px solid %(border)s; border-radius: 10px; margin-top: 14px; padding: 16px 10px 10px; }
         QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
-        QComboBox, QLineEdit, QKeySequenceEdit, QDoubleSpinBox, QSpinBox { background: %(panel)s; border: 1px solid %(border)s; border-radius: 6px; padding: 7px; min-height: 20px; selection-background-color: %(accent)s; selection-color: %(bg)s; }
+        QComboBox, QLineEdit, QKeySequenceEdit, QDoubleSpinBox, QSpinBox { background: %(surface)s; border: 1px solid %(border)s; border-radius: 6px; padding: 7px; min-height: 20px; selection-background-color: %(selected)s; selection-color: %(text)s; }
         QTextEdit, QPlainTextEdit, QAbstractItemView { background: %(panel)s; alternate-background-color: %(bg)s; border: 1px solid %(border)s; selection-background-color: %(selected)s; selection-color: %(text)s; }
         QComboBox QAbstractItemView { background: %(panel)s; selection-background-color: %(selected)s; selection-color: %(text)s; }
         QComboBox::drop-down { border: none; width: 20px; }
         QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { width: 20px; background: %(hover)s; border-left: 1px solid %(border)s; }
         QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover { background: %(selected)s; }
         QMenu { background: %(panel)s; border: 1px solid %(border)s; padding: 6px; }
-        QMenu::item { padding: 9px 24px; border-radius: 5px; }
+        QMenu::item { padding: 9px 14px; border-radius: 5px; }
         QMenu::item:selected { background: %(selected)s; }
-        QSlider::groove:horizontal { height: 5px; background: %(border)s; border-radius: 2px; }
+        QMenu::separator { height: 1px; margin: 5px 8px; background: %(line)s; }
+        QSlider::groove:vertical { width: 5px; background: %(track)s; border-radius: 2px; }
+        QSlider::add-page:vertical { background: %(accent)s; border-radius: 2px; }
+        QSlider::handle:vertical { background: %(thumb)s; border: 2px solid %(accent)s; height: 13px; margin: 0 -6px; border-radius: 8px; }
+        QSplitter::handle { background: %(line)s; border-radius: 3px; }
+        QSplitter::handle:hover { background: %(accent)s; }
+        QSlider::groove:horizontal { height: 5px; background: %(track)s; border-radius: 2px; }
         QSlider::sub-page:horizontal { background: %(accent)s; border-radius: 2px; }
-        QSlider::handle:horizontal { background: %(accent)s; border: 2px solid %(panel)s; width: 13px; margin: -6px 0; border-radius: 8px; }
+        QSlider::handle:horizontal { background: %(thumb)s; border: 2px solid %(accent)s; width: 13px; margin: -6px 0; border-radius: 8px; }
         QScrollArea { background: transparent; border: none; border-radius: 0; }
         QListWidget, QTableWidget { background: %(panel)s; border: 1px solid %(border)s; border-radius: 8px; }
         QListWidget::item:selected { background: %(selected)s; border: 1px solid %(accent)s; border-radius: 6px; }

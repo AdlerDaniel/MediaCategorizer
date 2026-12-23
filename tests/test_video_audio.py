@@ -4,6 +4,8 @@ import shutil
 import subprocess
 import tempfile
 import time
+import threading
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -52,6 +54,27 @@ class VideoAudioTests(unittest.TestCase):
         self.assertGreater(max(peaks[210:290]), .5)
         self.assertLess(max(peaks[110:190]), max(peaks[210:290]) / 2)
         self.assertEqual(len(peaks), 300)
+
+    def test_cancelling_probe_releases_a_slow_process_promptly(self):
+        job = AudioWaveform()
+        errors = []
+        def run_probe():
+            try:
+                job._probe_process([sys.executable, '-c', 'import time; time.sleep(10)'],
+                                   capture_output=True, timeout=30, creationflags=CREATE_FLAGS)
+            except Exception as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=run_probe)
+        thread.start()
+        deadline = time.monotonic()+3
+        while job.process is None and time.monotonic()<deadline:
+            time.sleep(.002)
+        self.assertIsNotNone(job.process)
+        job.cancel()
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(job.process)
+        self.assertTrue(any(isinstance(exc, ExportCancelled) for exc in errors), errors)
 
     def test_waveform_delayed_antiphase_stereo_does_not_disappear(self):
         ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=24:duration=3',
@@ -200,6 +223,8 @@ class VideoAudioTests(unittest.TestCase):
                 self.assertFalse(window.file_reservations.is_busy(self.path))
                 self.assertFalse(window.render_progress.isVisible())
                 self.assertEqual(window.waveform.message, 'В видео нет звуковой дорожки')
+                self.assertFalse(window.remove_audio_btn.isEnabled())
+                self.assertFalse(window.volume_control.isEnabled())
                 self.assertFalse(probe(self.path)['audio'])
             window.close()
             window.thread_pool.waitForDone()

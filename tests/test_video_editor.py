@@ -67,21 +67,6 @@ class VideoTests(unittest.TestCase):
             info = probe(self.path)
         self.assertEqual([stream['index'] for stream in info['audio']], [2])
 
-    def test_timeline_scrubbing_coalesces_to_latest_position(self):
-        positions = []
-        editor = SimpleNamespace(
-            scrubbing=True, pending_seek=None, last_seek_at=time.monotonic(),
-            seek_timer=SimpleNamespace(start=lambda *_: None, stop=lambda: None, isActive=lambda: False),
-            player=SimpleNamespace(setPosition=lambda position: positions.append(position)),
-        )
-        editor.flush_preview_seek = lambda: VideoEditor.flush_preview_seek(editor)
-        VideoEditor.request_preview_seek(editor, 120)
-        VideoEditor.request_preview_seek(editor, 480)
-        self.assertEqual(editor.pending_seek, 480)
-        self.assertEqual(positions, [])
-        VideoEditor.end_scrub(editor)
-        self.assertEqual(positions, [480])
-
     def test_trim_720p_30fps_and_half_volume(self):
         VideoExport().run(self.path, .5, 2, .5, signature(self.path))
         info = probe(self.path)

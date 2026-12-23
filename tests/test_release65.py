@@ -43,9 +43,9 @@ class Release65Tests(unittest.TestCase):
  def test_horizon_preview_undo_restores_source(self):
   with tempfile.TemporaryDirectory() as d:
    image=QImage(400,300,QImage.Format_RGB32);image.fill(Qt.red);path=Path(d)/'photo.png';image.save(str(path))
-   editor=PhotoEditor(path);editor.canvas.set_ratio(1);editor.tools.setCurrentIndex(2);editor.angle.setValue(10)
+   editor=PhotoEditor(path);editor.angle.setValue(10)
    self.assertNotEqual(editor.canvas.image.size(),image.size())
-   self.assertFalse(editor.canvas.crop_enabled);self.assertTrue(editor.canvas.selection.isEmpty())
+   self.assertTrue(editor.canvas.crop_enabled);self.assertEqual(editor.canvas.selection,editor.canvas.image.rect())
    editor.undo();self.assertEqual(editor.canvas.image,image);self.assertEqual(editor.angle.value(),0)
    editor.reject();editor.deleteLater()
  def test_fixed_and_floating_controls(self):

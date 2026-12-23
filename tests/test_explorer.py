@@ -3,11 +3,13 @@ os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 import tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
+from PIL import Image
 from PySide6.QtCore import Qt,QEvent,QItemSelectionModel
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication,QInputDialog,QMessageBox
 from PySide6.QtTest import QTest
-from media_categorizer.explorer import ExplorerDialog,shell_transfer,valid_name
+from media_categorizer.explorer import ExplorerDialog,FORMAT,SIZE,shell_transfer,valid_name
+from media_categorizer.constants import IMAGE_EXTENSIONS
 from test_gui import TestWindow,HeldQueue
 
 class ExplorerTests(unittest.TestCase):
@@ -78,6 +80,68 @@ class ExplorerTests(unittest.TestCase):
   self.select(self.folder/'notes.txt')
   with patch.object(QMessageBox,'question',return_value=QMessageBox.No):self.dialog.trash_selection()
   self.assertTrue((self.folder/'notes.txt').exists())
+ def test_format_column_sorts_oriented_photos_numerically_in_both_directions(self):
+  wide=self.folder/'wide.png'
+  rotated=self.folder/'rotated.jpg'
+  near=self.folder/'almost-wide.png'
+  broken=self.folder/'broken.png'
+  Image.new('RGB',(160,90)).save(wide)
+  Image.new('RGB',(159,90)).save(near)
+  exif=Image.Exif();exif[274]=6
+  Image.new('RGB',(160,90)).save(rotated,exif=exif)
+  broken.write_bytes(b'bad photo')
+  tab=self.dialog.current();proxy=tab.proxy
+  header=tab.tree.header()
+  self.assertEqual(header.visualIndex(FORMAT)+1,header.visualIndex(SIZE))
+  def display(path):
+   index=proxy.mapFromSource(tab.model.index(str(path)).siblingAtColumn(FORMAT))
+   return proxy.data(index) if index.isValid() else None
+  tab.tree.sortByColumn(FORMAT,Qt.DescendingOrder)
+  self.wait(lambda:display(wide)=='16:9' and display(rotated)=='9:16')
+  def names():
+   root=tab.tree.rootIndex()
+   return [proxy.index(row,0,root).data() for row in range(proxy.rowCount(root))]
+  self.assertEqual(names()[:5],['nested',wide.name,near.name,self.photo.name,rotated.name])
+  self.assertIsNone(display(broken))
+  tab.tree.sortByColumn(FORMAT,Qt.AscendingOrder)
+  self.assertEqual(names()[:5],['nested',rotated.name,self.photo.name,near.name,wide.name])
+  self.select(rotated)
+  self.dialog.filter_media(IMAGE_EXTENSIONS)
+  self.assertEqual(self.count(),6)
+  self.assertEqual(tab.selected(),[rotated])
+  self.dialog.set_mode(True)
+  self.assertEqual(names()[:5],['nested',rotated.name,self.photo.name,near.name,wide.name])
+ def test_media_menu_with_icons_selection_and_file_properties(self):
+  tab=self.dialog.current()
+  self.wait(lambda:tab.model.dimensions(tab.model.index(str(self.photo))) == (40,30))
+  self.select(self.photo)
+  menu=self.dialog.build_context_menu()
+  try:
+   actions={a.text().split('\t')[0]:a for a in menu.actions() if not a.isSeparator()}
+   self.assertTrue(all(not a.icon().isNull() for a in actions.values()))
+   self.assertIn('Изменить в программе',actions)
+   self.assertIn('Открыть с помощью…',actions)
+   self.assertEqual(sum(a.isSeparator() for a in menu.actions()),3)
+   actions['Копировать путь'].trigger()
+   self.assertEqual(self.app.clipboard().text(),str(self.photo))
+   with patch.object(QMessageBox,'information') as info:
+    actions['Свойства'].trigger()
+   self.assertIn('40 × 30 пикселей (4:3)',info.call_args.args[2])
+  finally:
+   menu.deleteLater()
+ def test_context_target_selects_right_clicked_row_or_clears_on_background(self):
+  from PySide6.QtCore import QPoint
+  tab=self.dialog.current()
+  tab.menuRequested.disconnect(self.dialog.context_menu)
+  self.select(self.photo)
+  index=tab.proxy.mapFromSource(tab.model.index(str(self.folder/'notes.txt')))
+  tab.request_menu(tab.tree.visualRect(index).center())
+  self.assertEqual(tab.selected(),[self.folder/'notes.txt'])
+  tab.request_menu(QPoint(tab.tree.viewport().width()//2,tab.tree.viewport().height()-10))
+  self.assertEqual(tab.selected(),[])
+  menu=self.dialog.build_context_menu()
+  self.assertIn('Обновить', [a.text().split('\t')[0] for a in menu.actions()])
+  menu.deleteLater()
  def test_invalid_names(self):
   for name in ('','..','NUL.txt','COM1','name.','name ','a/b','a\\b','a:b'):
    with self.subTest(name=name),self.assertRaises(ValueError):valid_name(name)

@@ -9,6 +9,7 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from fractions import Fraction
+from .native_engine import montage, run_encoder
 
 CREATE_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 
@@ -26,10 +27,10 @@ def signature(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def probe(path):
+def probe(path, runner=None):
     try:
-        result = subprocess.run([tool('ffprobe'), '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
-                                capture_output=True, timeout=30, creationflags=CREATE_FLAGS)
+        result = (runner or subprocess.run)([tool('ffprobe'), '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
+                                           capture_output=True, timeout=30, creationflags=CREATE_FLAGS)
     except subprocess.TimeoutExpired as exc:
         raise OSError("Не удалось прочитать параметры видео за 30 секунд.") from exc
     if result.returncode:
@@ -58,20 +59,13 @@ def probe(path):
     # it can start the export because there is no decoder for that stream.
     audio = [s for s in data['streams']
              if s.get('codec_type') == 'audio' and s.get('codec_name') not in (None, '', 'none')]
-    return dict(duration=duration, width=width, height=height, stream=video, audio=audio)
+    return dict(duration=duration, width=width, height=height, stream=video, audio=audio,
+                streams=data['streams'], container=data.get('format', {}))
 
 
 def encoding(suffix):
-    if suffix in ('.mp4', '.m4v', '.mov', '.mkv', '.avi'):
-        mux = {'.mov':'mov', '.mkv':'matroska', '.avi':'avi'}.get(suffix, 'mp4')
-        return mux, ['-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-c:a', 'aac', '-b:a', '192k']
-    if suffix == '.webm':
-        return 'webm', ['-c:v', 'libvpx-vp9', '-deadline', 'good', '-cpu-used', '4', '-crf', '30', '-b:v', '0', '-c:a', 'libopus', '-b:a', '160k']
-    if suffix == '.wmv':
-        return 'asf', ['-c:v', 'wmv2', '-b:v', '5M', '-c:a', 'wmav2', '-b:a', '192k']
-    if suffix in ('.mpeg', '.mpg'):
-        return 'mpeg', ['-c:v', 'mpeg2video', '-q:v', '3', '-c:a', 'mp2', '-b:a', '192k']
-    raise ValueError('Этот контейнер пока не поддерживается редактором.')
+    mux, codecs = montage('encoding', suffix=suffix)
+    return mux, codecs
 
 
 @dataclass(frozen=True)
@@ -86,66 +80,26 @@ class ExportOptions:
     normalize: bool = False
     crop_rect: tuple = ()
 
+    def _geometry(self, info):
+        return montage('geometry', self, source=[info['width'], info['height']])
+
     def geometry(self, info):
-        width, height = info['width'], info['height']
-        if self.rotation % 180:
-            width, height = height, width
-        if self.crop_rect:
-            width, height = width*self.crop_rect[2], height*self.crop_rect[3]
-        elif self.crop_ratio:
-            a, b = map(int, self.crop_ratio.split(':'))
-            width, height = min(width, height*a/b), min(height, width*b/a)
-        return max(2, int(width)//2*2), max(2, int(height)//2*2)
+        crop, _ = self._geometry(info)
+        return tuple(crop[:2])
 
     def segments(self, start, end):
-        cursor, result = start, []
-        for left, right in sorted(self.cuts):
-            if left >= end or right <= start:
-                continue
-            left, right = max(start, left), min(end, right)
-            if right <= cursor:
-                continue
-            if left > cursor:
-                result.append((cursor, left))
-            cursor = max(cursor, right)
-        if cursor < end:
-            result.append((cursor, end))
-        return [(a, b) for a, b in result if b-a >= .001]
+        return [tuple(segment) for segment in montage('segments', self, range=[start, end])]
 
     def dimensions(self, info):
-        source_width, source_height = self.geometry(info)
-        if self.resolution == 'source':
-            return source_width, source_height
-        if self.resolution not in ('720', '1080'):
-            raise ValueError('Неизвестное разрешение.')
-        short, long = (720, 1280) if self.resolution == '720' else (1080, 1920)
-        scale = min(long/max(source_width, source_height), short/min(source_width, source_height))
-        return max(2, round(source_width*scale/2)*2), max(2, round(source_height*scale/2)*2)
+        _, output = self._geometry(info)
+        return tuple(output)
 
     def crop_geometry(self, info):
-        width,height = info['width'],info['height']
-        if self.rotation % 180: width,height = height,width
-        cw,ch = self.geometry(info)
-        if self.crop_rect:
-            x,y = int(width*self.crop_rect[0])//2*2,int(height*self.crop_rect[1])//2*2
-        else:
-            x,y = int((width-cw)/2)//2*2,int((height-ch)/2)//2*2
-        return cw,ch,x,y
+        crop, _ = self._geometry(info)
+        return tuple(crop)
 
     def validate(self):
-        if self.crop_rect:
-            if len(self.crop_rect)!=4 or not all(math.isfinite(v) for v in self.crop_rect):
-                raise ValueError('Неверная рамка кадрирования.')
-            x,y,w,h=self.crop_rect
-            if min(x,y)<0 or min(w,h)<=0 or x+w>1.000001 or y+h>1.000001:
-                raise ValueError('Рамка выходит за границы видео.')
-        if self.fps not in (0, 24, 25, 30, 60) or self.quality not in ('high', 'balanced', 'compact'):
-            raise ValueError('Неверные параметры экспорта.')
-        if self.rotation not in (0, 90, 180, 270) or self.crop_ratio not in ('', '16:9', '9:16', '1:1'):
-            raise ValueError('Неверные параметры кадрирования.')
-        for left, right in self.cuts:
-            if not all(math.isfinite(v) for v in (left, right)) or left < 0 or right <= left:
-                raise ValueError('Неверные границы удаляемого фрагмента.')
+        montage('validate', self)
 
     def estimate_bytes(self, info, duration):
         width, height = self.dimensions(info)
@@ -179,6 +133,11 @@ class VideoExport:
         if self.cancelled.is_set():
             raise ExportCancelled('Сохранение отменено. Исходное видео не изменено.')
 
+    def encode(self, args, duration, progress, limit):
+        run_encoder(args, self.cancelled,
+                    lambda us: progress(min(limit, max(0, int(us * limit / (duration * 1000000))))))
+        self.check_cancelled()
+
     def run(self, path, start, end, volume, expected, progress=lambda value: None, options=None):
         path = Path(path)
         options = options or ExportOptions()
@@ -191,85 +150,22 @@ class VideoExport:
         info = probe(path)
         if end > info['duration'] + .05 or end-start < 1/30:
             raise ValueError('Выберите отрезок не короче одного кадра в пределах видео.')
-        width, height = options.dimensions(info)
-        segments = options.segments(start, end)
-        duration = sum(b-a for a, b in segments)
-        if duration < 1/30:
-            raise ValueError('После удаления фрагментов должен остаться хотя бы один кадр.')
-        mux, codecs = encoding(path.suffix.lower())
-        if "-crf" in codecs:
-            codecs[codecs.index("-crf")+1] = str(({"high":18,"balanced":20,"compact":28} if mux != "webm" else {"high":24,"balanced":30,"compact":38})[options.quality])
-        if "-q:v" in codecs:
-            codecs[codecs.index("-q:v")+1] = str({"high":2,"balanced":3,"compact":7}[options.quality])
-        if mux == "asf":
-            codecs[codecs.index("-b:v")+1] = {"high":"8M","balanced":"5M","compact":"2M"}[options.quality]
+        plan = montage('export', options, source=[info['width'], info['height']],
+                       range=[start, end], volume=volume, suffix=path.suffix.lower(),
+                       video_stream=info['stream']['index'], audio_streams=[s['index'] for s in info['audio']])
+        width, height = plan['size']
+        duration, mux = plan['duration'], plan['mux']
         fd, name = tempfile.mkstemp(prefix='.mediacategorizer-video-', suffix='.part', dir=path.parent)
         os.close(fd)
         temporary = Path(name)
         try:
-            filters = 'scale=trunc(iw*sar/2)*2:ih,setsar=1'
-            if options.rotation == 90:
-                filters += ',transpose=clock'
-            elif options.rotation == 180:
-                filters += ',hflip,vflip'
-            elif options.rotation == 270:
-                filters += ',transpose=cclock'
-            if options.mirror:
-                filters += ',hflip'
-            if options.crop_ratio or options.crop_rect:
-                cw,ch,cx,cy = options.crop_geometry(info)
-                filters += f',crop={cw}:{ch}:{cx}:{cy}'
-            filters += f',scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1'
-            if options.fps:
-                filters += f',fps={options.fps}'
-            graph, inputs = [], []
-            count, audio_count = len(segments), len(info['audio'])
-            # Independent trim branches preserve every audio stream, including silent videos.
-            streams = [('v', info['stream']['index'])] + [('a'+str(i), s['index']) for i, s in enumerate(info['audio'])]
-            for kind, index in streams:
-                split = 'split' if kind == 'v' else 'asplit'
-                if count > 1:
-                    graph.append(f'[0:{index}]{split}={count}' + ''.join(f'[{kind}src{i}]' for i in range(count)))
-                for i, (left, right) in enumerate(segments):
-                    source = f'{kind}src{i}' if count > 1 else f'0:{index}'
-                    trim, pts = ('trim', 'setpts') if kind == 'v' else ('atrim', 'asetpts')
-                    graph.append(f'[{source}]{trim}=start={left-start:.6f}:end={right-start:.6f},{pts}=PTS-STARTPTS[{kind}seg{i}]')
-            for i in range(count):
-                inputs.extend([f'[vseg{i}]'] + [f'[a{j}seg{i}]' for j in range(audio_count)])
-            graph.append(''.join(inputs) + f'concat=n={count}:v=1:a={audio_count}[joinedv]' + ''.join(f'[joineda{j}]' for j in range(audio_count)))
-            graph.append(f'[joinedv]{filters}[outv]')
-            maps = ['-map', '[outv]']
-            for j in range(audio_count):
-                sound = ('loudnorm=I=-16:TP=-1.5:LRA=11,' if options.normalize else '') + f'volume={volume:.6f}'
-                if options.normalize:
-                    sound += ',alimiter=limit=0.89:level=false:latency=true'
-                graph.append(f'[joineda{j}]{sound}[outa{j}]')
-                maps += ['-map', f'[outa{j}]']
             args = [tool('ffmpeg'), '-hide_banner', '-nostdin', '-y', '-v', 'error', '-ss', f'{start:.6f}', '-i', str(path),
-                    '-t', f'{duration:.6f}', '-filter_complex', ';'.join(graph), *maps, *codecs, '-pix_fmt', 'yuv420p',
+                    '-t', f'{duration:.6f}', '-filter_complex', plan['graph'], *plan['maps'], *plan['codecs'], '-pix_fmt', 'yuv420p',
                     '-metadata:s:v:0', 'rotate=0', '-fps_mode', 'cfr' if options.fps else 'vfr', '-progress', 'pipe:1', '-nostats']
             if mux in ('mp4', 'mov'):
                 args += ['-movflags', '+faststart']
             args += ['-f', mux, str(temporary)]
-            with tempfile.TemporaryFile() as errors:
-                self.check_cancelled()
-                self.process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=errors, stdin=subprocess.DEVNULL,
-                                                creationflags=CREATE_FLAGS, text=True, encoding='utf-8')
-                if self.cancelled.is_set():
-                    self.cancel()
-                for line in self.process.stdout:
-                    if line.startswith('out_time_us='):
-                        try:
-                            progress(min(95, max(0, int(float(line.split('=')[1]) / (duration*1000000)*95))))
-                        except ValueError:
-                            pass
-                code = self.process.wait()
-                self.process.stdout.close()
-                self.check_cancelled()
-                if code:
-                    errors.seek(0, 2)
-                    errors.seek(max(0, errors.tell()-3000))
-                    raise OSError(errors.read().decode('utf-8', errors='replace'))
+            self.encode(args, duration, progress, 95)
             progress(96)
             result = probe(temporary)
             fps = float(Fraction(result['stream']['avg_frame_rate']))
@@ -287,9 +183,119 @@ class VideoExport:
             progress(100)
             return result
         finally:
-            process = self.process
-            if process is not None and process.poll() is None:
-                process.kill()
-                process.wait()
-            self.process = None
             temporary.unlink(missing_ok=True)
+
+
+class ReduceQuality(VideoExport):
+    '''Resize only the primary video stream. Never replace on partial success.'''
+    def _passthrough_hashes(self, path):
+        # Validate even opaque Apple tracks for which ffprobe has no codec ID.
+        self.check_cancelled()
+        cmd = [tool('ffmpeg'), '-v', 'error', '-nostdin', '-i', str(path),
+               '-map', '0', '-map', '-0:V:0', '-c', 'copy', '-f', 'streamhash',
+               '-hash', 'sha256', 'pipe:1']
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              creationflags=CREATE_FLAGS) as process:
+            self.process = process
+            try:
+                if self.cancelled.is_set():
+                    process.terminate()
+                hashes, error = process.communicate()
+                self.check_cancelled()
+                if process.returncode or not hashes:
+                    raise OSError('Не удалось проверить сопутствующие дорожки. Исходник сохранён.')
+                return hashes
+            finally:
+                self.process = None
+
+    def run(self, path, expected, progress=lambda value: None):
+        from .preview_720 import fit_720
+        path = Path(path)
+        self.check_cancelled()
+        if signature(path) != expected:
+            raise ValueError('Видео изменилось. Файл не заменён.')
+        info = probe(path)
+        w, h = fit_720(info['width'], info['height'])
+        if max(info['width'], info['height']) <= 1280 and min(info['width'], info['height']) <= 720:
+            progress(100)
+            return dict(info, unchanged=True)
+
+        stream = info['stream']
+        idx = stream['index']
+        mux, _ = encoding(path.suffix.lower())
+        # MOV files can have an mp4 extension after categorization.
+        if mux in ('mov', 'mp4'):
+            mux = 'mov' if info['container'].get('tags', {}).get('major_brand', '').strip() == 'qt' else mux
+        codec = {'webm':'libvpx-vp9', 'asf':'wmv2', 'mpeg':'mpeg2video'}.get(mux, 'libx264')
+        ten_bit = '10' in stream.get('pix_fmt', '') or stream.get('color_transfer') in ('smpte2084', 'arib-std-b67')
+        if codec == 'libx264' and (stream.get('codec_name') == 'hevc' or ten_bit):
+            codec = 'libx265'
+        args = [tool('ffmpeg'), '-hide_banner', '-nostdin', '-y', '-v', 'error', '-xerror',
+                '-i', str(path), '-map', '0', '-map_metadata', '0', '-map_chapters', '0',
+                '-c', 'copy', f'-c:{idx}', codec, f'-filter:{idx}', f'scale={w}:{h}:flags=lanczos,setsar=1',
+                f'-fps_mode:{idx}', 'passthrough', f'-pix_fmt:{idx}', 'yuv420p10le' if ten_bit else 'yuv420p']
+        if codec in ('libx264','libx265'):
+            args += [f'-preset:{idx}', 'fast', f'-crf:{idx}', '19']
+            if codec == 'libx265':
+                args += ['-x265-params', 'log-level=error:pools=4']
+                if mux in ('mp4','mov'):
+                    args += [f'-tag:{idx}', 'hvc1']
+        elif codec == 'libvpx-vp9':
+            args += [f'-b:{idx}', '0', f'-crf:{idx}', '26', '-cpu-used', '4']
+        else:
+            args += [f'-q:{idx}', '3']
+        apple_tracks = mux == 'mov' and any(s.get('codec_tag_string') in ('apac', 'mebx')
+                                             for s in info['streams'])
+        if mux in ('mp4','mov') and not apple_tracks:
+            args += ['-movflags', '+faststart']
+        fd, name = tempfile.mkstemp(prefix='.mediacategorizer-720-', suffix='.part', dir=path.parent)
+        os.close(fd)
+        temp = Path(name)
+        try:
+            self.check_cancelled()
+            self.encode(args + ['-progress', 'pipe:1', '-nostats', '-f', mux, str(temp)],
+                        info['duration'], progress, 95)
+            self.check_cancelled()
+            if apple_tracks:
+                from .mov_tracks import preserve_apple_tracks
+                preserve_apple_tracks(path, temp)
+            result = probe(temp)
+            def other_tracks(data):
+                return [(s.get('codec_type'), s.get('codec_name'), s.get('channels'), s.get('sample_rate'),
+                         s.get('codec_tag_string') if apple_tracks else None)
+                        for s in data['streams'] if s['index'] != data['stream']['index']]
+            if (result['width'], result['height']) != (w, h) or other_tracks(info) != other_tracks(result):
+                raise OSError('Не удалось сохранить размеры или сопутствующие дорожки. Исходник сохранён.')
+            if abs(result['duration'] - info['duration']) > .15:
+                raise OSError('Изменилась длительность. Исходник сохранён.')
+            for key in ('nb_frames', 'color_transfer', 'color_primaries'):
+                before, after = stream.get(key), result['stream'].get(key)
+                if before and after != before:
+                    raise OSError('Изменились параметры видео. Исходник сохранён.')
+            rates = [data.get('avg_frame_rate') for data in (stream, result['stream'])]
+            if all(rate and rate != '0/0' for rate in rates) and abs(Fraction(rates[0]) - Fraction(rates[1])) > .1:
+                raise OSError('Частота кадров изменилась. Исходник сохранён.')
+            if apple_tracks:
+                progress(96)
+                if self._passthrough_hashes(path) != self._passthrough_hashes(temp):
+                    raise OSError('Сопутствующие дорожки изменились. Исходник сохранён.')
+            progress(99)
+            with temp.open('r+b') as complete:
+                os.fsync(complete.fileno())
+            # Windows may retain a short-lived decoder/indexer lock. Recheck
+            # identity on every retry and never delete the original first.
+            for attempt in range(21):
+                self.check_cancelled()
+                if signature(path) != expected:
+                    raise ValueError('Файл изменился во время обработки. Он не заменён.')
+                try:
+                    os.replace(temp, path)
+                    break
+                except PermissionError as exc:
+                    if getattr(exc, 'winerror', None) not in (5, 32, 33) or attempt == 20:
+                        raise
+                    self.cancelled.wait(.1)
+            progress(100)
+            return result
+        finally:
+            temp.unlink(missing_ok=True)

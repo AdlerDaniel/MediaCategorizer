@@ -8,7 +8,8 @@ from PySide6.QtCore import Qt, QRect, QPoint
 from PySide6.QtGui import QImage, QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
-from media_categorizer.photo_editor import PhotoEditor, CropCanvas, fingerprint, load_photo, replace_photo
+from media_categorizer.photo_editor import (PhotoEditor, CropCanvas, fingerprint, load_photo,
+                                            mirror_photo_file, photo_state, replace_photo)
 
 class EditorTests(unittest.TestCase):
     @classmethod
@@ -28,6 +29,87 @@ class EditorTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_quick_mirror_preserves_pixels_and_alpha_without_rereading(self):
+        from PIL import Image, ImageOps
+        for suffix in ('png', 'webp'):
+            path = self.path.with_suffix('.' + suffix)
+            if suffix == 'webp':
+                with Image.open(self.path) as source:
+                    source.save(path, lossless=True)
+            with Image.open(path) as source:
+                wanted = ImageOps.mirror(source.convert('RGBA'))
+            with patch('media_categorizer.photo_editor.read_image', side_effect=AssertionError):
+                result = mirror_photo_file(path, photo_state(path))
+            self.assertEqual(result.pixelColor(0, 0).getRgb(), wanted.getpixel((0, 0)))
+            with Image.open(path) as saved:
+                self.assertEqual(saved.convert('RGBA').tobytes(), wanted.tobytes())
+
+    def test_quick_mirror_rejects_replaced_or_changed_photo(self):
+        state = photo_state(self.path)
+        self.path.write_bytes(b'changed')
+        with self.assertRaises(ValueError):
+            mirror_photo_file(self.path, state)
+        self.assertEqual(self.path.read_bytes(), b'changed')
+        self.path.write_bytes(self.original)
+        from PIL import Image
+        save = Image.Image.save
+        def change_during_save(photo, *args, **kwargs):
+            save(photo, *args, **kwargs)
+            self.path.write_bytes(b'external')
+        with patch.object(Image.Image, 'save', change_during_save):
+            with self.assertRaises(ValueError):
+                mirror_photo_file(self.path)
+        self.assertEqual(self.path.read_bytes(), b'external')
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_phone_jpeg_mirrors_in_display_coordinates_without_losing_maps(self):
+        from PIL import Image, ImageOps
+        from media_categorizer.image_io import read_image
+        path = self.path.with_suffix('.jpg')
+        main = Image.new('RGB', (96, 64), 'green')
+        main.paste('blue', (4, 8, 24, 45))
+        aux = Image.new('L', (48, 32), 90)
+        for orientation in (None, 0, *range(1, 9)):
+            with self.subTest(orientation=orientation):
+                exif = Image.Exif()
+                if orientation is not None:
+                    exif[315] = 'Camera'
+                if orientation:
+                    exif[274] = orientation
+                main.save(path, format='MPO', save_all=True, append_images=[aux, aux],
+                          **({'exif': exif} if exif else {}))
+                original = path.read_bytes()
+                before = read_image(path)
+                with Image.open(path) as source:
+                    expected = ImageOps.mirror(ImageOps.exif_transpose(source))
+                    primary = source.mpinfo[0xb002][0]['Size']
+                preview = mirror_photo_file(path, photo_state(path))
+                self.assertEqual(preview, before.flipped(Qt.Horizontal))
+                with Image.open(path) as saved:
+                    self.assertEqual(saved.n_frames, 3)
+                    self.assertEqual(ImageOps.exif_transpose(saved).tobytes(), expected.tobytes())
+                    self.assertEqual(saved.getexif().get(315), 'Camera' if exif else None)
+                    size = saved.mpinfo[0xb002][0]['Size']
+                    self.assertEqual(path.read_bytes()[size:], original[primary:])
+                    for frame in (1, 2):
+                        saved.seek(frame)
+                        saved.load()
+                        self.assertEqual(saved.size, aux.size)
+                mirror_photo_file(path)
+                self.assertEqual(read_image(path), before)
+                if orientation:
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_mirror_never_flattens_an_animation(self):
+        from PIL import Image
+        path = self.path.with_suffix('.gif')
+        Image.new('RGB', (16, 16), 'red').save(path, save_all=True,
+            append_images=[Image.new('RGB', (16, 16), 'blue')], duration=100)
+        original = path.read_bytes()
+        with self.assertRaises(ValueError):
+            mirror_photo_file(path)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_reflections_crop_and_atomic_replacement(self):
         editor = PhotoEditor(self.path)

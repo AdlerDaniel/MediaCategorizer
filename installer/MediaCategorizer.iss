@@ -1,15 +1,15 @@
 #ifndef AppVersion
-#define AppVersion "6.5.1"
+#define AppVersion "7.0.1"
 #endif
 #define AppKey "Software\MediaCategorizer"
 #define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\MediaCategorizer_is1"
 [Setup]
 AppId=MediaCategorizer
-AppName=Media Categorizer
+AppName=Контент менеджер
 AppVersion={#AppVersion}
-AppPublisher=Media Categorizer
-DefaultDirName={localappdata}\Programs\MediaCategorizer
-DefaultGroupName=Media Categorizer
+AppPublisher=Контент менеджер
+DefaultDirName=C:\Program1\MediaCategorizer
+DefaultGroupName=Контент менеджер
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -38,6 +38,12 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 [Files]
 Source: "..\dist\MediaCategorizer.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Sorter.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Kadr.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\content_engine.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\dist\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\media_categorizer\assets\LUCIDE-LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\dist\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
 [Registry]
@@ -46,15 +52,30 @@ Root: HKCU; Subkey: "{#AppKey}"; ValueType: string; ValueName: "Version"; ValueD
 #ifndef UpdateOnly
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: unchecked
-[Icons]
-Name: "{group}\Media Categorizer"; Filename: "{app}\MediaCategorizer.exe"
-Name: "{autodesktop}\Media Categorizer"; Filename: "{app}\MediaCategorizer.exe"; Tasks: desktopicon
 #endif
+[InstallDelete]
+Type: files; Name: "{userprograms}\Сортировщик\Сортировщик.lnk"
+Type: dirifempty; Name: "{userprograms}\Сортировщик"
+Type: files; Name: "{autodesktop}\Сортировщик.lnk"
+Type: files; Name: "{userprograms}\Media Categorizer\Media Categorizer.lnk"
+Type: dirifempty; Name: "{userprograms}\Media Categorizer"
+Type: files; Name: "{autodesktop}\Media Categorizer.lnk"
+[Icons]
+Name: "{userprograms}\Контент менеджер\Контент менеджер"; Filename: "{app}\MediaCategorizer.exe"
+Name: "{autodesktop}\Контент менеджер"; Filename: "{app}\MediaCategorizer.exe"; Check: WantDesktopIcon
 [Run]
-Filename: "{app}\MediaCategorizer.exe"; Description: "Запустить Media Categorizer"; Flags: nowait postinstall skipifsilent; BeforeInstall: PrepareAppEnvironment
+Filename: "{app}\MediaCategorizer.exe"; Description: "Запустить Контент менеджер"; Flags: nowait postinstall skipifsilent; BeforeInstall: PrepareAppEnvironment
 Filename: "{app}\MediaCategorizer.exe"; Flags: nowait; Check: RestartAfterUpdate; BeforeInstall: PrepareAppEnvironment
 [Code]
-var ExistingDir: String;
+var ExistingDir: String; HadDesktopIcon: Boolean;
+function WantDesktopIcon(): Boolean;
+begin
+#ifdef UpdateOnly
+  Result := HadDesktopIcon;
+#else
+  Result := HadDesktopIcon or WizardIsTaskSelected('desktopicon');
+#endif
+end;
 function SetEnvironmentVariable(lpName, lpValue: String): Boolean;
 external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 procedure PrepareAppEnvironment();
@@ -71,6 +92,9 @@ function InitializeSetup(): Boolean;
 var ExistingVersion: String; OldVersion, NewVersion: Int64;
 begin
   Result := False;
+  HadDesktopIcon := FileExists(ExpandConstant('{autodesktop}\Контент менеджер.lnk')) or
+                    FileExists(ExpandConstant('{autodesktop}\Media Categorizer.lnk')) or
+                    FileExists(ExpandConstant('{autodesktop}\Сортировщик.lnk'));
   RegQueryStringValue(HKCU, '{#AppKey}', 'InstallDir', ExistingDir);
 #ifdef UpdateOnly
   if (ExistingDir = '') or not FileExists(ExistingDir + '\MediaCategorizer.exe') or
@@ -93,7 +117,7 @@ end;
 procedure InitializeWizard();
 begin
   WizardForm.DirEdit.Text := ExistingDir;
-  WizardForm.WelcomeLabel1.Caption := 'Обновление Media Categorizer';
+  WizardForm.WelcomeLabel1.Caption := 'Обновление «Контент менеджера»';
 end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin

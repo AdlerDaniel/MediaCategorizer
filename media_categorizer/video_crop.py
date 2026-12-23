@@ -9,18 +9,25 @@ from .ui import IconButton
 class VideoCropDialog(QDialog):
     def __init__(self, image, crop=(), parent=None):
         super().__init__(parent)
+        self.setObjectName('embeddedEditor')
         self.setWindowTitle('Кадрирование видео')
         self.resize(850,700)
         self.canvas=CropCanvas(image)
-        self.ratios=QComboBox()
-        for label,value in [('Исходный',image.width()/image.height()),('Свободно',None),('16:9',16/9),('9:16',9/16),('1:1',1),('4:5',.8)]:
+        self.canvas.inset=7
+        self.ratios=QComboBox(self)
+        for label,value in [('Исходный',image.width()/image.height()),('Свободно',None),('16:9',16/9),('9:16',9/16),('1:1',1),('4:5',.8),('2:3',2/3),('3:2',3/2),('4:3',4/3),('3:4',3/4)]:
             self.ratios.addItem(label,value)
         self.ratios.hide()
         self.ratios.currentIndexChanged.connect(self.choose_ratio)
         layout=QVBoxLayout(self)
-        layout.addWidget(RatioCards(self.ratios))
-        layout.addWidget(self.canvas,1)
-        layout.addWidget(QLabel('Перетаскивайте стороны и углы рамки. Внутри рамки — перемещение.'))
+        body = QHBoxLayout()
+        body.addWidget(self.canvas,1)
+        from .editor_widgets import Inspector
+        inspector = Inspector()
+        inspector.section('Кадрирование')
+        inspector.column.addWidget(RatioCards(self.ratios))
+        body.addWidget(inspector)
+        layout.addLayout(body,1)
         row=QHBoxLayout()
         cancel,apply=IconButton('x','Отмена'),IconButton('check','Применить')
         apply.setProperty('primary',True)

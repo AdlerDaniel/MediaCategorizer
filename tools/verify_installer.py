@@ -10,7 +10,7 @@ import sys
 import tempfile
 import winreg
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from media_categorizer.constants import APP_VERSION
+from media_categorizer.constants import APP_VERSION, APP_NAME
 ROOT = Path(__file__).resolve().parents[1]
 KEY = 'Software/MediaCategorizer'.replace('/', chr(92))
 UNINSTALL = 'Software/Microsoft/Windows/CurrentVersion/Uninstall/MediaCategorizer_is1'.replace('/', chr(92))
@@ -38,7 +38,9 @@ def main():
     report = {}
     logs = ROOT / 'build/installer-qa'
     logs.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='MediaCategorizer-install-') as temporary:
+    test_temp = ROOT / 'build' / 'test-temp'
+    test_temp.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='MediaCategorizer-install-', dir=test_temp) as temporary:
         base = Path(temporary)
         target = base / 'Application'
         env = dict(os.environ, APPDATA=str(base / 'config'))
@@ -58,7 +60,7 @@ def main():
             execute(update, 'missing-install-blocked', success=False)
             execute(setup, 'install', '/DIR=' + str(target), '/NOICONS', '/TASKS=')
             assert Path(value(KEY, 'InstallDir')) == target
-            assert value(UNINSTALL, 'DisplayName').startswith('Media Categorizer')
+            assert value(UNINSTALL, 'DisplayName').startswith(APP_NAME)
             executable = target / 'MediaCategorizer.exe'
             expected = digest(ROOT / 'dist/MediaCategorizer.exe')
             if args.baseline:
@@ -72,12 +74,16 @@ def main():
                 set_version('4.9.0')
             execute(update, 'update', '/DIR=' + str(base / 'WrongFolder'))
             assert digest(executable) == expected
+            for item in (ROOT / 'dist/runtime').rglob('*'):
+                if item.is_file():
+                    assert digest(target / 'runtime' / item.relative_to(ROOT / 'dist/runtime')) == digest(item)
+            report['runtime_libraries_verified'] = True
             assert not (base / 'WrongFolder').exists()
             assert value(KEY, 'Version') == APP_VERSION
             assert original == (settings.read_bytes(), journal.read_bytes())
             assert len(list(target.glob('unins*.exe'))) == 1
             powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-            smoke = subprocess.run([str(powershell), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'tools/verify_exe.ps1'), '-Executable', str(executable)], capture_output=True, text=True, timeout=60)
+            smoke = subprocess.run([str(powershell), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'tools/verify_exe.ps1'), '-Executable', str(executable)], capture_output=True, text=True, encoding='utf-8', timeout=60)
             assert smoke.returncode == 0, smoke.stdout + smoke.stderr
             report['installed_app_launch'] = json.loads(smoke.stdout.strip())
             for binary in ('ffmpeg.exe', 'ffprobe.exe'):

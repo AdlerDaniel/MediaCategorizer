@@ -1,8 +1,9 @@
-from PySide6.QtCore import QEvent, QRectF, QSize, QSizeF, Qt, Signal
-from PySide6.QtGui import QImage, QPainter, QWindow, QTransform
-from PySide6.QtMultimedia import QVideoFrame
-from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
-from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QFrame, QWidget, QSizePolicy, QGraphicsView, QGraphicsScene
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QImage, QPainter, QWindow
+from PySide6.QtMultimedia import QVideoFrame, QVideoSink
+from .mpv_player import AVAILABLE as USE_MPV
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QFrame, QWidget, QSizePolicy
 from .view_geometry import PanZoom
 from .ui import COLORS
 from PySide6.QtGui import QColor
@@ -13,7 +14,6 @@ class PanZoomInput:
         self.view = PanZoom()
         self._drag_position = None
         self._wheel_remainder = 0.0
-        self.setToolTip("Колесо — масштаб под курсором; левая кнопка — перемещение увеличенного медиа")
 
     def _area_and_source(self):
         raise NotImplementedError
@@ -117,6 +117,16 @@ class VideoViewport(QAbstractScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.refresh_theme()
+
+    def refresh_theme(self):
+        color = COLORS[QApplication.instance().property('theme') or 'dark']['bg']
+        self.setStyleSheet('VideoViewport { background: '+color+'; border: none; }')
+        palette = self.viewport().palette()
+        palette.setColor(palette.ColorRole.Window,QColor(color))
+        palette.setColor(palette.ColorRole.Base,QColor(color))
+        self.viewport().setPalette(palette)
+        self.viewport().setAutoFillBackground(True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -137,6 +147,7 @@ class ImageCanvas(PanZoomInput, QWidget):
     def __init__(self, message="", parent=None):
         super().__init__(parent)
         self._image = QImage()
+        self._mirroring = False
         self._message = str(message or "")
         self._init_interaction()
         self.setMinimumSize(1, 1)
@@ -155,7 +166,8 @@ class ImageCanvas(PanZoomInput, QWidget):
     def text(self):
         return self._message
 
-    def set_image(self, image: QImage):
+    def set_image(self, image: QImage, *, mirroring=False):
+        self._mirroring = mirroring
         self._image = QImage(image) if image is not None and not image.isNull() else QImage()
         if not self._image.isNull():
             self._message = ""
@@ -184,43 +196,43 @@ class ImageCanvas(PanZoomInput, QWidget):
         area, source = self._area_and_source()
         x, y, width, height = self.view.rectangle(*area, *source)
         target = QRectF(x, y, width, height)
+        if self._mirroring:
+            painter.translate(2*x + width, 0)
+            painter.scale(-1, 1)
         painter.drawImage(target, self._image)
         painter.end()
 
 
-class VideoCanvas(PanZoomInput, QGraphicsView):
+class VideoCanvas(PanZoomInput, QWidget if USE_MPV else QVideoWidget):
     zoomChanged = Signal(int)
     pointerMoved = Signal()
 
-    """Native Qt video surface with adaptive geometry.
+    """Native surface with shared pan, zoom and rotation geometry."""
 
-    QVideoWidget keeps the decoded frame in Qt's video pipeline instead of
-    converting every 4K/60fps frame to QImage in Python.  This is the main
-    playback-performance change in V4.2.
-    """
+    def videoSink(self):
+        return self._sink if USE_MPV else super().videoSink()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if USE_MPV:
+            for surface in self.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+                surface.setGeometry(self.rect())
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._scene = QGraphicsScene(self)
-        self.setScene(self._scene)
-        self._video_item = QGraphicsVideoItem()
-        self._scene.addItem(self._video_item)
-        self.setFrameShape(QFrame.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._source_size = QSize(16, 9)
         self._auto_rotation = 0
         self._manual_rotation = 0
         self._frame_rotation = 0
         self._init_interaction()
         self.setMinimumSize(1, 1)
-        self._video_item.setAspectRatioMode(Qt.IgnoreAspectRatio)
+        if USE_MPV:
+            self._sink = QVideoSink(self)
+        else:
+            self.setAspectRatioMode(Qt.IgnoreAspectRatio)
         QApplication.instance().installEventFilter(self)
         if parent is not None:
             parent.installEventFilter(self)
-
-    def videoSink(self):
-        return self._video_item.videoSink()
 
     def mouseMoveEvent(self,event):
         self.pointerMoved.emit()
@@ -343,9 +355,3 @@ class VideoCanvas(PanZoomInput, QGraphicsView):
         area, source = self._area_and_source()
         x, y, width, height = self.view.rectangle(*area, *source)
         self.setGeometry(round(x), round(y), max(1, round(width)), max(1, round(height)))
-        source=QSize(self._source_size)
-        if self._frame_rotation % 180:source.transpose()
-        self._video_item.setSize(QSizeF(source))
-        self._video_item.setTransform(QTransform().rotate(self._manual_rotation+self._auto_rotation-self._frame_rotation))
-        self.setSceneRect(self._video_item.sceneBoundingRect())
-        self.fitInView(self.sceneRect(),Qt.IgnoreAspectRatio)

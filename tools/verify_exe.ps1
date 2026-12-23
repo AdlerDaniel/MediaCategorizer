@@ -1,5 +1,6 @@
-param([string]$Executable = (Join-Path $PSScriptRoot '../dist/MediaCategorizer.exe'))
+﻿param([string]$Executable = (Join-Path $PSScriptRoot '../dist/MediaCategorizer.exe'))
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 Add-Type -TypeDefinition @'
 using System;
 using System.Text;
@@ -26,15 +27,20 @@ public static class MediaCategorizerSmokeWindow {
 '@
 
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
-$tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$tempParent = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../build/test-temp'))
+New-Item -ItemType Directory -Path $tempParent -Force | Out-Null
 $configRoot = [IO.Path]::GetFullPath((Join-Path $tempParent ('MediaCategorizer-smoke-' + [guid]::NewGuid().ToString('N'))))
 New-Item -ItemType Directory -Path $configRoot | Out-Null
 $originalAppData = $env:APPDATA
+$originalPortableHome = $env:MEDIACATEGORIZER_HOME
+$originalLocalAppData = $env:LOCALAPPDATA
 $originalQtPlatform = $env:QT_QPA_PLATFORM
 $ownedIds = @()
 $started = $null
 try {
     $env:APPDATA = $configRoot
+    $env:LOCALAPPDATA = $configRoot
+    $env:MEDIACATEGORIZER_HOME = $configRoot
     $env:QT_QPA_PLATFORM = 'windows'
     $started = Start-Process -FilePath $Executable -WorkingDirectory (Split-Path $Executable) -WindowStyle Hidden -PassThru
     $ownedIds += $started.Id
@@ -50,7 +56,7 @@ try {
             if ($errorWindow -ne [IntPtr]::Zero) {
                 throw 'The packaged application displayed an exception dialog.'
             }
-            $windowHandle = [MediaCategorizerSmokeWindow]::Find($candidateId, 'Media Categorizer')
+            $windowHandle = [MediaCategorizerSmokeWindow]::Find($candidateId, 'Контент менеджер')
             if ($windowHandle -ne [IntPtr]::Zero) {
                 $foundWindow = $windowHandle
                 break
@@ -60,11 +66,11 @@ try {
         Start-Sleep -Milliseconds 200
     }
     if (-not $foundWindow) { throw 'Application window was not found.' }
-    $title = 'Media Categorizer'
+    $title = 'Контент менеджер'
     $closed = [MediaCategorizerSmokeWindow]::PostMessage($foundWindow, 16, [IntPtr]::Zero, [IntPtr]::Zero)
     if (-not $started.WaitForExit(10000)) { throw 'Application did not exit after normal close.' }
     if ($started.ExitCode -ne 0) { throw "Application exited with code $($started.ExitCode)." }
-    $settingsCreated = Test-Path (Join-Path $configRoot 'MediaCategorizer/settings_v4.json')
+    $settingsCreated = Test-Path (Join-Path $configRoot 'data/settings_v4.json')
     if (-not $settingsCreated) { throw 'Isolated settings were not saved.' }
     [pscustomobject]@{
         title = $title
@@ -77,7 +83,7 @@ finally {
     foreach ($ownedId in ($ownedIds | Sort-Object -Descending)) {
         $owned = Get-Process -Id $ownedId -ErrorAction SilentlyContinue
         if ($owned) {
-            foreach ($caption in @('Media Categorizer', 'Unhandled exception in script')) {
+            foreach ($caption in @('Контент менеджер', 'Unhandled exception in script')) {
                 $handle = [MediaCategorizerSmokeWindow]::Find($ownedId, $caption)
                 if ($handle -ne [IntPtr]::Zero) {
                     $null = [MediaCategorizerSmokeWindow]::PostMessage($handle, 16, [IntPtr]::Zero, [IntPtr]::Zero)
@@ -87,6 +93,8 @@ finally {
         }
     }
     $env:APPDATA = $originalAppData
+    $env:LOCALAPPDATA = $originalLocalAppData
+    $env:MEDIACATEGORIZER_HOME = $originalPortableHome
     $env:QT_QPA_PLATFORM = $originalQtPlatform
     # Delete only the unique test directory, after checking its resolved boundary.
     $resolvedConfig = (Resolve-Path -LiteralPath $configRoot).Path

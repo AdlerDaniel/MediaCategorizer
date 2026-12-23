@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Сортировщик</title>
+  <desc>Светлая папка #F5EBDA на тёмном фоне #161312.</desc>
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0" stop-color="#F5EBDA"/>
+      <stop offset="1" stop-color="#D6C6AF"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="176" fill="#161312"/>
+  <path d="M256 230H392C439 230 453 253 469 284C483 311 500 328 526 328H768C815 328 854 365 854 411V698C854 746 817 784 768 784H256C209 784 172 747 172 698V312C172 267 209 230 256 230Z" fill="url(#back)"/>
+  <path id="front" d="M256 384H689C729 384 754 407 771 443L854 602V698C854 746 817 784 768 784H256C209 784 172 747 172 698V467C172 421 209 384 256 384Z" fill="#F5EBDA"/>
+</svg>

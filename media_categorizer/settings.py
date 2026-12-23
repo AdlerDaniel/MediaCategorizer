@@ -1,12 +1,25 @@
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 from PySide6.QtGui import QKeySequence
 from .constants import APP_FOLDER, ACTION_LABELS, DEFAULT_CATEGORIES, DEFAULT_TEMPLATE
 
+
+def migrate_video_preview_policy(settings):
+    """Enable 720p once for existing profiles, then respect the user's choice."""
+    if settings.get('video_preview_policy') != 'live-720-v2':
+        settings['smooth_video_preview'] = True
+        settings['video_preview_policy'] = 'live-720-v2'
+
+
 def app_config_dir() -> Path:
+    from .storage import data_directory
+    portable = data_directory()
+    if portable is not None:
+        return portable
     if os.name == "nt":
         base = Path(os.environ.get("APPDATA", Path.home()))
     else:
@@ -130,6 +143,14 @@ def save_settings(data):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, ensure_ascii=False, indent=2)
-        os.replace(name, destination)
+        # Windows can briefly lock the destination after the previous write.
+        for delay in (0.01, 0.03, 0.06, None):
+            try:
+                os.replace(name, destination)
+                break
+            except PermissionError as exc:
+                if delay is None or getattr(exc, 'winerror', None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
     finally:
         Path(name).unlink(missing_ok=True)

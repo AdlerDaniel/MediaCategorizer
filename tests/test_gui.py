@@ -15,6 +15,18 @@ from media_categorizer_v4_5 import FileOperationTask, MediaCategorizer
 
 
 class TestWindow(MediaCategorizer):
+    def load_folder(self, *args, **kwargs):
+        super().load_folder(*args, **kwargs)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if not self._folder_loading and (not self.current_file or
+                    self.current_file.suffix.lower() not in {'.png', '.jpg', '.heic', '.heif'} or
+                    not self.current_image.isNull()):
+                return
+            time.sleep(.001)
+        raise AssertionError('Folder/photo load did not finish')
+
     def _preload_window(self):
         pass
 
@@ -26,7 +38,7 @@ class HeldQueue:
     def __init__(self):
         self.tasks = []
 
-    def start(self, task):
+    def start(self, task, priority=0):
         self.tasks.append(task)
 
 
@@ -89,28 +101,27 @@ class WindowTests(unittest.TestCase):
     def test_theme_round_trip_preserves_categories(self):
         from media_categorizer.settings import load_settings
         original = self.app.palette().window().color()
-        self.window.theme_actions["light"].trigger()
+        self.window.theme_actions["blue_light"].trigger()
         self.assertNotEqual(original, self.app.palette().window().color())
         saved = load_settings()
-        self.assertEqual(saved['theme'], 'light')
+        self.assertEqual(saved['theme'], 'blue_light')
         self.assertEqual(saved['categories'], self.window.categories)
         self.window.close()
         other = TestWindow()
         try:
-            self.assertEqual(self.app.property('theme'), 'light')
+            self.assertEqual(self.app.property('theme'), 'blue_light')
             self.assertEqual(other.theme_btn.icon_name, 'moon')
-            other.theme_actions["dark"].trigger()
-            self.assertEqual(load_settings()['theme'], 'dark')
+            other.theme_actions["blue_dark"].trigger()
+            self.assertEqual(load_settings()['theme'], 'blue_dark')
         finally:
             other.close()
             other.deleteLater()
 
     def test_custom_switch_keyboard_and_compact_layout(self):
         from PySide6.QtTest import QTest
-        self.window.multi_btn.setFocus()
-        QTest.keyClick(self.window.multi_btn, Qt.Key_Space)
-        self.assertTrue(self.window.multi_btn.isChecked())
-        self.assertTrue(self.window.apply_tags_btn.isVisible())
+        self.assertFalse(hasattr(self.window,'multi_btn'))
+        self.assertEqual(self.app.property('ui_size'),'compact')
+        self.assertTrue(self.app.property('icon_labels'))
         self.window.resize(1400, 720)
         self.app.processEvents()
         self.assertLessEqual(self.window.width(), 1400)
@@ -130,7 +141,7 @@ class WindowTests(unittest.TestCase):
             dialog.canvas.selection = QRect(10, 10, 100, 80)
             dialog.save()
             return dialog.result()
-        with patch.object(PhotoEditor, 'exec', edit):
+        with patch.object(self.window, 'run_editor', edit):
             self.window.edit_photo()
         self.assertFalse(self.window.file_reservations.is_busy(path))
         self.assertTrue(self.window.edit_photo_btn.isEnabled())
@@ -204,10 +215,16 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(len(self.window.undo_stack), 1)
 
     def test_two_queued_operations_keep_independent_reservations(self):
+        self.window.showNormal()
+        self.window.resize(1040, 780)
+        self.app.processEvents()
+        workspace_geometry = self.window.workspace.geometry()
         first = self.window.current_file
         self.window.process_categories(["COPY"])
         second = self.window.current_file
         self.window.process_categories(["COPY"])
+        self.app.processEvents()
+        self.assertEqual(self.window.workspace.geometry(), workspace_geometry)
         self.assertEqual(len(self.window.file_operation_queue), 1)
         self.complete_next()
         self.assertFalse(self.window.file_reservations.is_busy(first))
@@ -215,6 +232,7 @@ class WindowTests(unittest.TestCase):
         self.complete_next()
         self.assertFalse(self.window.file_reservations.is_busy(second))
         self.assertEqual(len(self.window.undo_stack), 2)
+        self.assertEqual(self.window.workspace.geometry(), workspace_geometry)
 
     def test_real_background_queue_finishes_and_unlocks(self):
         self.window.thread_pool = QThreadPool.globalInstance()
@@ -254,14 +272,15 @@ class WindowTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_photo_wheel_anchor_drag_and_reset(self):
+        # Cover both axes so bounded pan can preserve the cursor anchor.
         canvas = self.window.image_label
-        self.window.set_zoom_percent(200)
+        self.window.set_zoom_percent(300)
         anchor = QPoint(canvas.width() * 3 // 5, canvas.height() // 2)
         area, source = canvas._area_and_source()
         x, y, width, height = canvas.view.rectangle(*area, *source)
         image_point = ((anchor.x() - x) / width, (anchor.y() - y) / height)
         self.send_wheel(canvas, anchor)
-        self.assertEqual(self.window.zoom_slider.value(), 210)
+        self.assertEqual(self.window.zoom_slider.value(), 310)
         x, y, width, height = canvas.view.rectangle(*area, *source)
         self.assertAlmostEqual((anchor.x() - x) / width, image_point[0])
         self.assertAlmostEqual((anchor.y() - y) / height, image_point[1])

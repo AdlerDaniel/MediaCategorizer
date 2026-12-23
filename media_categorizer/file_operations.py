@@ -3,6 +3,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -16,10 +17,24 @@ def rename_no_replace(source: Path, target: Path):
     source, target = Path(source), Path(target)
     if os.name == "nt":
         # Windows rename (unlike replace) refuses an existing destination.
-        os.rename(source, target)
+        from .native_engine import publish_file
+        publish_file(source, target)
     else:
         os.link(source, target)
         source.unlink()
+
+
+def rename_after_release(source, target, timeout=2):
+    """Retry transient Windows media handles in the worker, never the UI thread."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            rename_no_replace(source, target)
+            return
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) not in (32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(.02)
 
 
 def _same_device(source, target_dir):
@@ -96,7 +111,7 @@ def perform_file_operation(kind, source, target, progress=None, receipt=None):
         raise FileExistsError(f'Файл назначения уже существует: {target}')
     total = source.stat().st_size
     if kind == 'move' and _same_device(source, target.parent):
-        rename_no_replace(source, target)
+        rename_after_release(source, target)
         if progress:
             progress(total, total)
         return target
@@ -108,14 +123,16 @@ def perform_file_operation(kind, source, target, progress=None, receipt=None):
         temporary = Path(name)
         try:
             with os.fdopen(fd, 'wb') as dst:
-                copied = 0
-                while chunk := src.read(16 * 1024 * 1024):
-                    dst.write(chunk)
-                    copied += len(chunk)
+                if os.name == 'nt':
+                    from .native_engine import copy_locked
+                    copied = copy_locked(src, dst, progress, total)
+                else:
+                    shutil.copyfileobj(src, dst)
+                    copied = dst.tell()
+                    dst.flush()
+                    os.fsync(dst.fileno())
                     if progress:
                         progress(copied, total)
-                dst.flush()
-                os.fsync(dst.fileno())
             if file_state(source) != expected or copied != total:
                 raise OSError('Источник изменился во время копирования. Исходный файл сохранён.')
             shutil.copystat(source, temporary)
